@@ -38,7 +38,20 @@ typedef struct Ctx {
     uint64_t excl_val, excl_val2;
     uint64_t tail_return;
     uint8_t tail_pending;
+    // Anillo de las últimas instrucciones ARM ejecutadas en este hilo (solo con --traza).
+    // Se vuelca al cerrar para ver qué precedió a una corrupción de datos.
+#define NX_TRACE_RING 64
+    struct { uint64_t pc, lr, x0, x1, x2, x3, sp; } ring[NX_TRACE_RING];
+    uint32_t ring_head;
 } Ctx;
+
+static inline void nx_trace_pc(Ctx *c, uint64_t pc) {
+    c->pc = pc;
+    uint32_t h = c->ring_head++ & (NX_TRACE_RING - 1);
+    typeof(c->ring[0]) *e = &c->ring[h];
+    e->pc = pc; e->lr = c->x[30]; e->x0 = c->x[0]; e->x1 = c->x[1];
+    e->x2 = c->x[2]; e->x3 = c->x[3]; e->sp = c->sp;
+}
 
 // A guest tail branch preserves the native caller even when LR was used as
 // scratch storage or still contains the address of an earlier BL.
@@ -126,6 +139,9 @@ enum {
 void nx_map_fixed(uint64_t addr, uint64_t size, const char *what);
 uint64_t nx_now_ns(void);
 uint64_t nx_ticks(void);
+uint64_t nx_tick_hz(void);            // 19,2 MHz; 31,25 MHz en Switch 2
+uint64_t nx_ticks_de_ns(uint64_t ns);
+void nx_clock_gettime(Ctx *c);
 void nx_svc(Ctx *c, uint32_t imm);
 void nx_thread_create(Ctx *c);
 void nx_thread_create_core(Ctx *c);
@@ -137,7 +153,7 @@ uint64_t nx_mrs(Ctx *c, int reg);
 void nx_msr(Ctx *c, int reg, uint64_t v);
 void nx_dc_zva(Ctx *c, uint64_t addr);
 __attribute__((noreturn)) void nx_trap(Ctx *c, uint64_t pc, uint32_t word, const char *why);
-__attribute__((noreturn)) void nx_bad_jump(Ctx *c, uint64_t from, uint64_t to);
+void nx_bad_jump(Ctx *c, uint64_t from, uint64_t to);
 // Diagnóstico sin segundo fallo (nxrt.c): lectura de memoria del invitado que devuelve 0 en vez de SIGSEGV, y la
 // cadena de marcos (fp, lr) de la pila del invitado.
 int nx_leer_seguro(uint64_t a, void *out, size_t n);

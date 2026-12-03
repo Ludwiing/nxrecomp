@@ -14,7 +14,7 @@ _ZN2nn2os11FreeTlsSlotENS0_7TlsSlotE nx_tls_free
 _ZN2nn2os11GetTlsValueENS0_7TlsSlotE nx_tls_get
 _ZN2nn2os11SetTlsValueENS0_7TlsSlotEm nx_tls_set
 _ZN2nn2os19GetUsedTlsSlotCountEv nx_tls_used
-# Hookshot HLE: el SDK de OoT entra en MapAliasStack al crear sus hilos; crear el hilo host directamente evita esa ruta.
+# HLE de hilos: el SDK de Switch 2 entra en MapAliasStack al crear sus hilos; crear el hilo host directamente evita esa ruta.
 _ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi nx_thread_create
 _ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mii nx_thread_create_core
 _ZN2nn2os11StartThreadEPNS0_10ThreadTypeE nx_thread_start
@@ -63,3 +63,46 @@ _ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE nxcodec_sync
 # reciben este archivo cuando son de Switch 2), y no hay un accesorio de vibración propio de Ounce montado.
 _ZN2nn2pl16IsRunningOnOunceEv =1
 _ZN2nn3hid29IsOunceVibrationDeviceMountedERKNS0_21VibrationDeviceHandleE =0
+# SetupGpuErrorHandler aborta al registrar un system worker (RegisterSystemWorkerHandler); el handler de error de GPU
+# no se necesita en el host y el hilo que lo llama queda atascado en un svcBreak Panic sobrevivido, bloqueando un
+# núcleo. Sustituir por no-op libera ese núcleo para los hilos que lo necesitan (procesamiento de entrada, etc.).
+_ZN2nn2oe20SetupGpuErrorHandlerEv =0
+# clock_gettime del SDK de Switch 2 usa un vDSO interno que no funciona fuera de la consola: su ruta de éxito
+# devuelve 0 (el caller lo interpreta como "no disponible") y clock_gettime retorna -1 siempre. Usar el del host.
+clock_gettime nx_clock_gettime
+# nn::socket::detail::Initialize crea hilos y conecta al servicio BSD de Horizon; fuera de la consola esa ruta falla
+# y el juego aborta con resultado 0x81b. Devolver 0 (éxito) evita el abort; las operaciones individuales pasan por
+# IPC al stub BSD del runtime (devuelve ENETDOWN). Finalize no necesita hacer nada si Initialize fue un no-op.
+# Distintos juegos usan distintas sobrecargas: cubrir las variantes con y sin detail:: e internal::.
+_ZN2nn6socket6detail10InitializeERKNS0_6ConfigE =0
+_ZN2nn6socket6detail10InitializeEi =0
+_ZN2nn6socket6detail10InitializeEPiii =0
+_ZN2nn6socket6detail10InitializeEPvmmi =0
+_ZN2nn6socket10InitializeERKNS0_6ConfigE =0
+_ZN2nn6socket10InitializeEPvmmi =0
+_ZN2nn6socket8internal10InitializeEi =0
+_ZN2nn6socket8internal10InitializeEPiii =0
+_ZN2nn6socket6detail13IsInitializedEv =0
+_ZN2nn6socket13IsInitializedEv =0
+_ZN2nn6socket6detail8FinalizeEv =0
+_ZN2nn6socket6detail8FinalizeEi =0
+_ZN2nn6socket8FinalizeEv =0
+_ZN2nn6socket8FinalizeEi =0
+# EventFd: el SDK crea eventfds a través del servicio BSD; en Linux usamos eventfd() directo.
+_ZN2nn6socket6detail7EventFdEmi nx_socket_eventfd
+_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE nx_socket_eventfd
+_ZN2nn6socket11EventFdReadEiPm nx_socket_eventfd_read
+_ZN2nn6socket12EventFdWriteEim nx_socket_eventfd_write
+_ZN2nn6socket6detail11NoSfEventFdEv nx_socket_nosf_eventfd
+_ZN2nn6socket6detail16NoSfEventFdCloseEi nx_socket_nosf_eventfd_close
+_ZN2nn6socket6detail18NoSfEventFdTriggerEi nx_socket_nosf_eventfd_trigger
+# Poll/Select sin red: devuelven 0 (timeout, sin eventos).
+_ZN2nn6socket6detail4PollEPNS0_6PollFdEmi nx_socket_poll
+_ZN2nn6socket6detail4PollEP6pollfdmi nx_socket_poll
+_ZN2nn6socket4PollEPNS0_6PollFdEmi nx_socket_poll
+_ZN2nn6socket4PollEP6pollfdmi nx_socket_poll
+# Errno: sin errores.
+_ZN2nn6socket6detail12GetLastErrnoEv nx_socket_no_error
+_ZN2nn6socket6detail12GetLastErrorEv nx_socket_no_error
+_ZN2nn6socket6detail9GetHErrnoEv nx_socket_no_error
+_ZN2nn6socket12GetLastErrnoEv nx_socket_no_error

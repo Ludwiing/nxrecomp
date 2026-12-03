@@ -896,6 +896,7 @@ static void reflect(GfxShader *s) {
     char stage[8];
     json_str(js, js + strlen(js), "stage", stage, sizeof stage);
     s->stage = !strcmp(stage, "cs") ? GFX_STAGE_CS : !strcmp(stage, "ps") ? GFX_STAGE_FS :
+               !strcmp(stage, "tcs") ? GFX_STAGE_TCS : !strcmp(stage, "tes") ? GFX_STAGE_TES :
                !strcmp(stage, "ts") ? GFX_STAGE_TASK : !strcmp(stage, "ms") ? GFX_STAGE_MESH : GFX_STAGE_VS;
     s->mvprev_banks = (uint32_t)json_int(js, js + strlen(js), "mvprev_banks", 0);
     for (int k = 0; k < GFX_RES_KINDS; k++) {
@@ -1312,7 +1313,7 @@ typedef struct {
 static int req_init(Req *r, int stage, const uint8_t *control, const uint8_t *code, uint64_t code_size, const uint8_t *c1,
                     const GfxShaderAnswers *a) {
     if (!control) return fail("missing control section", NULL), 0;
-    r->stage_name = stage == GFX_STAGE_VS ? "vs" : stage == GFX_STAGE_FS ? "ps" :
+    r->stage_name = stage == GFX_STAGE_VS ? "vs" : stage == GFX_STAGE_TCS ? "tcs" : stage == GFX_STAGE_TES ? "tes" : stage == GFX_STAGE_FS ? "ps" :
                     stage == GFX_STAGE_CS || stage == GFX_STAGE_TASK || stage == GFX_STAGE_MESH ? "cs" : NULL;
     if (!r->stage_name) return fail("stage is not translated", NULL), 0;
     memset(r->control, 0, sizeof r->control);

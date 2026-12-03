@@ -38,6 +38,20 @@ int main(void) {
     assert(usuario->handle(usuario, &r) == 0 && r.nout_objects == 0);
     for (uint32_t k = 0; k < r.out_size; k++) assert(r.out[k] == 0);  // sin red: bien, con ceros
     assert(!nx_servicio_otro("chat:x"));
+    ServiceObject *stpl = nx_servicio_otro("stpl:u");
+    assert(stpl && !strcmp(stpl->name, "stpl:u"));
+    uint32_t version = 3;
+    r = (NxRequest){.cmd = 0, .in = (uint8_t *)&version, .in_size = sizeof version};
+    assert(stpl->handle(stpl, &r) == 0 && r.nout_objects == 1);
+    ServiceObject *stream = r.out_objects[0];
+    uint8_t args[8] = {0};
+    r = (NxRequest){.cmd = 1, .in = args, .in_size = sizeof args};
+    assert(stream->handle(stream, &r) == 0 && r.out_size == 4);
+    uint32_t workspace;
+    memcpy(&workspace, r.out, sizeof workspace);
+    assert(workspace == 0);
+    r = (NxRequest){.cmd = 999};
+    assert(stream->handle(stream, &r) != 0);
     puts("chat:u: sm lo encuentra y responde bien sin red: PASS");
     return 0;
 }

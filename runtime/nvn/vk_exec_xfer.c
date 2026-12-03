@@ -85,6 +85,7 @@ typedef struct { volatile uint32_t *val; uint32_t mode, value; } EventWrite;
 
 static void event_cb(void *arg) {
     EventWrite *e = arg;
+    rt_diag_write("evento NVN", (uint64_t)(uintptr_t)e->val, 4);
     if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
     else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
     free(e);
@@ -93,6 +94,7 @@ static void event_cb(void *arg) {
 // NVNcounterData = {counter, timestamp}; timestamps are Tegra 19.2 MHz ticks (the base of GetSystemTick).
 static void write_counter(uint64_t addr, uint64_t counter) {
     uint64_t rec[2] = {counter, (uint64_t)((unsigned __int128)kern_now_ns() * 12 / 625)};
+    rt_diag_write("contador NVN", addr, sizeof rec);
     memcpy((void *)(uintptr_t)addr, rec, sizeof rec);
 }
 
@@ -336,11 +338,18 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
     memset(s, 0, sizeof *s);
     if (!t) return 0;
     TexVkFormat f;
-    if (!tex_vk_format(t->d.format, &f) || f.vk != f.ideal || f.expand_rgb || f.astc_bw) {
+    if (!tex_vk_format(t->d.format, &f) || (!f.astc_bw && (f.vk != f.ideal || f.expand_rgb))) {
         warn_once(W_FORMAT, "copy of format %#x texture (decoded or expanded on upload): skipped", t->d.format);
         return 0;
     }
-    s->bpb = nvn_fmt_bpb(t->d.format, &s->bw, &s->bh);
+    if (f.astc_bw) {
+        // ASTC decoded to RGBA8 on upload: the VkImage holds texels, not blocks
+        s->bpb = f.astc_bc ? 16 : 4;
+        s->bw = f.astc_bc ? 4 : 1;
+        s->bh = f.astc_bc ? 4 : 1;
+    } else {
+        s->bpb = nvn_fmt_bpb(t->d.format, &s->bw, &s->bh);
+    }
     s->img = vk_texture_get(t);
     if (!s->img || !s->bpb) {
         warn_once(W_FORMAT, "copy of format %#x texture without an image: skipped", t->d.format);

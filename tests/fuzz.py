@@ -275,7 +275,7 @@ def main():
     src.append("const uint32_t nx_words[] = {" + ",".join(f"0x{w:08x}u" for w, *_ in tests) + "};")
     open(os.path.join(bdir, "tests.c"), "w").write("\n".join(src) + "\n")
     exe = os.path.join(bdir, "driver")
-    subprocess.run(["clang", "-O1", "-march=x86-64-v3", "-w", f"-I{ROOT}/runtime", os.path.join(bdir, "tests.c"),
+    subprocess.run(["clang", "-O1", "-march=x86-64-v3", "-w", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", f"-I{ROOT}/runtime", os.path.join(bdir, "tests.c"),
                     os.path.join(HERE, "driver.c"), os.path.join(ROOT, "runtime", "nxrt.c"), "-lm", "-o", exe],
                    check=True)
 

@@ -23,26 +23,42 @@
 // NVNboolean nvnTexturePoolInitialize(NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t offset, int n)
 NVN_API(nvnTexturePoolInitialize) {
     *(dpool_t *)arg_p(c, 0) = (dpool_t){arg_p(c, 1), (int64_t)arg_x(c, 2), (int32_t)arg_x(c, 3)};
+    nvn_dpool_init(arg_p(c, 0), 0);
     NVN_LOG("TexturePool n=%d", (int)arg_x(c, 3));
     ret_x(c, 1);
 }
 // void nvnTexturePoolFinalize(NVNtexturePool *tp)
-NVN_API(nvnTexturePoolFinalize) { (void)c; }
+NVN_API(nvnTexturePoolFinalize) { nvn_dpool_finalize(arg_p(c, 0)); }
 // void nvnTexturePoolRegisterTexture(const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v)
 NVN_API(nvnTexturePoolRegisterTexture) {
-    gfx_backend()->texture_register((int)arg_x(c, 1), arg_p(c, 2), arg_p(c, 3));
+    nvn_dpool_texture(arg_p(c, 0), (int)arg_x(c, 1), arg_p(c, 2), arg_p(c, 3));
 }
+// void nvnTexturePoolRegisterImage(const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v):
+// el mango de imagen es el id del pool (nvnDeviceGetImageHandle) y el backend busca imágenes y texturas en la misma
+// tabla de descriptores, así que se registra igual que una textura.
+NVN_API(nvnTexturePoolRegisterImage) {
+    nvn_dpool_texture(arg_p(c, 0), (int)arg_x(c, 1), arg_p(c, 2), arg_p(c, 3));
+}
+// const NVNmemoryPool *nvn{Texture,Sampler}PoolGetMemoryPool(pool), ptrdiff_t ...GetMemoryOffset(pool),
+// int ...GetSize(pool): lo que el juego dio en Initialize (GetSize = cantidad de descriptores).
+NVN_API(nvnTexturePoolGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const dpool_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnTexturePoolGetMemoryOffset) { ret_x(c, (uint64_t)((const dpool_t *)arg_p(c, 0))->off); }
+NVN_API(nvnTexturePoolGetSize) { ret_x(c, (uint64_t)(uint32_t)((const dpool_t *)arg_p(c, 0))->n); }
+NVN_API(nvnSamplerPoolGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const dpool_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnSamplerPoolGetMemoryOffset) { ret_x(c, (uint64_t)((const dpool_t *)arg_p(c, 0))->off); }
+NVN_API(nvnSamplerPoolGetSize) { ret_x(c, (uint64_t)(uint32_t)((const dpool_t *)arg_p(c, 0))->n); }
 // NVNboolean nvnSamplerPoolInitialize(NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t offset, int n)
 NVN_API(nvnSamplerPoolInitialize) {
     *(dpool_t *)arg_p(c, 0) = (dpool_t){arg_p(c, 1), (int64_t)arg_x(c, 2), (int32_t)arg_x(c, 3)};
+    nvn_dpool_init(arg_p(c, 0), 1);
     NVN_LOG("SamplerPool n=%d", (int)arg_x(c, 3));
     ret_x(c, 1);
 }
 // void nvnSamplerPoolFinalize(NVNsamplerPool *sp)
-NVN_API(nvnSamplerPoolFinalize) { (void)c; }
+NVN_API(nvnSamplerPoolFinalize) { nvn_dpool_finalize(arg_p(c, 0)); }
 // void nvnSamplerPoolRegisterSampler(const NVNsamplerPool *sp, int id, const NVNsampler *s)
 NVN_API(nvnSamplerPoolRegisterSampler) {
-    gfx_backend()->sampler_register((int)arg_x(c, 1), &((const samp_t *)arg_p(c, 2))->p);
+    nvn_dpool_sampler(arg_p(c, 0), (int)arg_x(c, 1), &((const samp_t *)arg_p(c, 2))->p);
 }
 
 // ---------- Texture builder
@@ -452,6 +468,22 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
     }
     NVN_LOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)o, n, n ? (unsigned long long)sd[0].data : 0ull);
     return 1;
+}
+// NVN2 ProgramBuilder stores the same shader records accepted by ProgramSetShaders.
+NVN_API(nvnProgramBuilderSetDefaults) { memset(arg_p(c, 0), 0, sizeof(prog_builder_t)); }
+NVN_API(nvnProgramBuilderSetDevice) { ((prog_builder_t *)arg_p(c, 0))->dev = arg_p(c, 1); }
+NVN_API(nvnProgramBuilderSetShaders) {
+    prog_builder_t *b = arg_p(c, 0);
+    b->nstage = (int32_t)arg_x(c, 1);
+    b->sd = arg_p(c, 2);
+}
+// NVNboolean nvnProgramInitializeFromBuilder(NVNprogram *p, const NVNprogramBuilder *b)
+NVN_API(nvnProgramInitializeFromBuilder) {
+    const prog_builder_t *b = arg_p(c, 1);
+    prog_t *o = arg_p(c, 0);
+    memset(o, 0, sizeof *o);
+    o->magic = NVN_PROG_MAGIC;
+    ret_x(c, prog_set_shaders(o, b->nstage, b->sd));
 }
 // NVNboolean nvnProgramSetShaders(NVNprogram *p, int n, const NVNshaderData *sd)
 NVN_API(nvnProgramSetShaders) {

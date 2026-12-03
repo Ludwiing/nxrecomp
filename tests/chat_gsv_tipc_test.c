@@ -14,6 +14,7 @@
 // Lo que nxsvc_am.c y nxkern.c enlazan del resto del runtime y esta prueba no usa.
 uint64_t nx_now_ns(void) { return 0; }
 uint64_t nx_ticks(void) { return 0; }
+uint64_t nx_ticks_de_ns(uint64_t ns) { (void)ns; return 0; }
 const char *nx_describir_dir(uint64_t a, char *buf, size_t n) { (void)a; if (n) buf[0] = 0; return buf; }
 void nx_dispatch(Ctx *c, uint64_t addr) { (void)c; (void)addr; abort(); }
 int nx_leer_seguro(uint64_t a, void *out, size_t n) { memcpy(out, (void *)(uintptr_t)a, n); return 1; }

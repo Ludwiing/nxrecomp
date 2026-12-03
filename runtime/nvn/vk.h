@@ -402,6 +402,7 @@ void vk_mem_shutdown(void);                        // before vk_shutdown: waits 
 typedef struct {
     VkImage image;
     VkFormat format;               // after the fallbacks of tex_vk_format (ASTC -> RGBA8, RGB -> RGBA)
+    uint16_t nvn_format;           // original format, for compatible sampled views
     VkImageType type;
     VkImageViewType view_type;     // view of the whole image
     VkImageAspectFlags aspect;
@@ -515,7 +516,7 @@ void vk_backend_shutdown(void);            // presents, vk_sync_shutdown, vk_mem
 // Everything a graphics pipeline depends on, as the op stream carries it. Fields covered by dynamic state are read by
 // vk_pipeline_set_dynamic only and left out of the pipeline key.
 typedef struct VkPipeState {
-    const GfxShader *vs, *fs;              // gfx_shader_get results; fs NULL: no fragment stage (depth only)
+    const GfxShader *vs, *tcs, *tes, *fs;  // gfx_shader_get results; fs NULL: no fragment stage (depth only)
     const GfxShader *task, *mesh;          // NVN2 mesh pipeline: task optional; mesh required
     int32_t color_fmt[8];                  // NVNformat of colour target i (OP_SET_RT), 0 none
     int32_t depth_fmt;                     // NVNformat of the depth/stencil target, 0 none
@@ -529,6 +530,7 @@ typedef struct VkPipeState {
                                            // (OP_PRIM_RESTART, set by op_draw_idx); dynamic state only
     uint8_t feedback;                      // the fragment shader samples an attachment of the pass in the feedback
                                            // layout: 1 colour, 2 depth/stencil (VK_PIPELINE_CREATE_*_FEEDBACK_LOOP_BIT_EXT)
+    uint8_t patch_size;                    // OP_PATCH_SIZE, vertices per tessellation patch
     blend_st blend[8];                    // OP_BIND_STATE kind 0, indexed by blend_st.target
     color_st color;                        // kinds 1-5
     chmask_st chmask;

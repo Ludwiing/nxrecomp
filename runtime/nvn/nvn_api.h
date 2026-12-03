@@ -18,6 +18,11 @@
     }                                                                                                                \
     static void nvn_impl_##n(Cpu *c)
 void nvn_called(uint8_t *seen, const char *name);          // the counting prologue of NVN_API
+void nvn_dpool_init(dpool_t *p, int sampler);
+void nvn_dpool_finalize(dpool_t *p);
+void nvn_dpool_texture(const dpool_t *p, int id, const tex_t *t, const view_t *v);
+void nvn_dpool_sampler(const dpool_t *p, int id, const samp_par *s);
+void nvn_dpool_bind(const dpool_t *p, int sampler);
 #define NVN_LOG(...) do { if (rt_trace & RT_TRACE_GFX) rt_log("nvn: " __VA_ARGS__); } while (0)   // TOTK_TRACE=gfx
 // A wait for the GPU, the display or another thread gives the virtual core up until the end of the enclosing scope.
 #define NVN_BLOCKING() __attribute__((cleanup(kern_core_back))) int nvn_away_ = kern_core_away()
@@ -79,6 +84,7 @@ uint64_t nvn_tex_view_offset(const tex_t *t, const view_t *v);
 // (nvn_pins_sweep). Deferred binds (p_bind_handles.src != 0) hold the
 // handles read at submit (nvn_submit_prepare). Payloads of the ops nvn_obj.h does not define:
 typedef struct { volatile uint32_t *val; uint32_t mode, value; } p_signal_event;   // OP_SIGNAL_EVENT; mode: NVNeventSignalMode
+typedef struct { sync_t *sync; } p_fence_sync;                    // OP_FENCE_SYNC; marked with the submission's fence
 typedef struct { uint64_t type, addr; } p_report_counter;  // OP_REPORT_COUNTER: NVNcounterType, NVNcounterData address
 typedef struct { uint64_t type; } p_reset_counter;         // OP_RESET_COUNTER
 typedef struct { uint64_t src, dst, size; } p_copy_b2b;    // OP_COPY_B2B: GPU addresses
@@ -100,6 +106,7 @@ int nvn_handle_live(uint64_t handle);                      // 1 while the handle
                                                            // not added again)
 uint64_t nvn_handle_bytes(uint64_t handle);                // bytes of the copy, OP_BEGIN to OP_END; 0 if not live
 uint64_t nvn_submit_count(void);                           // QueueSubmitCommands calls so far
+void nvn_recorded_fences(const uint64_t *handles, int n, uint64_t fence);
 // Submits a texture pin outlives its last tex_pin and the release of the last recording copy naming it: about 20 s at
 // one submit a frame (MacNativeGames frees after two 600-submit windows).
 #define NVN_PIN_AGE 1200

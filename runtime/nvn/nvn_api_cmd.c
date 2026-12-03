@@ -32,6 +32,11 @@
 #define CTL_PER_RECORDING 64                // control memory one recording is reported to use
 #define COPY_PAGE_SHIFT 16                  // recording copy index granularity (release_copies)
 
+// NVN2 scheduling/recording hints have no replay-side state.
+NVN_API(nvnCommandBufferSetRecordingMode) { (void)c; }
+NVN_API(nvnCommandBufferSetComputeOverlapMode) { (void)c; }
+NVN_API(nvnCommandBufferSetGeometryProcessingMode) { (void)c; }
+
 // The guest thread of the command-buffer call in progress on this host thread: every command-buffer entry point takes
 // its object through cmd_of, so a record that runs out of command memory can call the game's callback (cmd_charge).
 static __thread Cpu *cmd_cpu;
@@ -1206,6 +1211,9 @@ NVN_API(nvnCommandBufferSetBlendColor) { memcpy(REC(cmd_of(c), OP_BLEND_COLOR, p
 // NVNeventWaitMode mode, uint32_t value), SetShaderScratchMemory(cmd, const NVNmemoryPool *pool, ptrdiff_t offset,
 // size_t size), SetPatchSize(cmd, int size)
 NVN_API(nvnCommandBufferWaitSync) { (void)c; }
+NVN_API(nvnCommandBufferFenceSync) {
+    REC(cmd_of(c), OP_FENCE_SYNC, p_fence_sync)->sync = arg_p(c, 1);
+}
 NVN_API(nvnCommandBufferWaitEvent) { (void)c; }
 NVN_API(nvnCommandBufferSetShaderScratchMemory) { (void)c; }
 NVN_API(nvnCommandBufferSetPatchSize) { (void)c; }
@@ -1301,6 +1309,18 @@ void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
 
 uint64_t nvn_submit_count(void) { return __atomic_load_n(&nsubmits, __ATOMIC_RELAXED); }
 
+void nvn_recorded_fences(const uint64_t *handles, int n, uint64_t fence) {
+    for (int i = 0; i < n; i++)
+        for (const op_hdr *h = nvn_op_first(handles[i]); h->op != OP_END; h = nvn_op_next(h))
+            if (h->op == OP_FENCE_SYNC) {
+                sync_t *s = ((const p_fence_sync *)nvn_op_payload(h))->sync;
+                if (s && s->magic == SYNC_MAGIC) {
+                    s->fence = fence;
+                    s->fenced = 1;
+                }
+            }
+}
+
 const char *nvn_op_name(uint32_t op) {
     static const char *const names[] = {
         "END", "JUMP", "BEGIN", "CALL", "SIGNAL_EVENT", "REPORT_COUNTER", "COPY_B2B", "UPDATE_UB", "SET_RT",
@@ -1309,7 +1329,7 @@ const char *nvn_op_name(uint32_t op) {
         "DRAW_IDX", "DISPATCH", "BARRIER", "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR",
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF",
-        "DRAW_MESH", "DRAW_MESH_IND", "VIEWPORT_SWIZZLES",
+        "DRAW_MESH", "DRAW_MESH_IND", "VIEWPORT_SWIZZLES", "FENCE_SYNC",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

@@ -987,6 +987,7 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
         plat_mutex_lock(&shadow_lock);
         if (r && r->smap && addr >= r->import_lo && addr + size <= r->import_hi) {
             mem_thaw(addr, size);
+            rt_diag_write("sombra de pool", addr, size);
             memcpy((void *)(uintptr_t)addr, r->smap + (addr - r->import_lo), size);
             s_wb_bytes += size;
         }

@@ -7,6 +7,9 @@
 
 #include "tex.h"
 
+// tex_deswizzle.c avisa al vigía de escrituras del runtime (nvn_host.c), que esta prueba no enlaza.
+void rt_diag_write(const char *who, uint64_t addr, uint64_t size) { (void)who; (void)addr; (void)size; }
+
 // tex_deswizzle.c también usa estas funciones de nvn_tex.c (solo para nvn_deswizzle_geom, que aquí no se prueba)
 int nvn_fmt_bpb(int f, int *bw, int *bh) { (void)f; *bw = *bh = 1; return 0; }
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *l) { (void)d; memset(l, 0, sizeof *l); }

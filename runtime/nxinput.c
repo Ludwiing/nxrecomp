@@ -1,7 +1,8 @@
 // Mandos: el teclado y los mandos de SDL se escriben en la memoria compartida de hid, donde el
 // juego (libnx o el SDK de Nintendo) lee el estado como en la consola: un mando Pro en el
 // jugador 1 y lo mismo en modo portátil. Offsets medidos con el compilador de devkitPro sobre
-// HidSharedMemory de libnx 4.12.
+// HidSharedMemory de libnx 4.12. El SDK de Switch 2 usa el mismo diseño (medido en DK Bananza: Attach
+// en sdk 0xae6fd94 pone el npad k en +0x9A00 + k*0x5000; GetNpadStates lee +0x28, +0x378 y +0x6C8).
 //
 // Teclado (como el predeterminado de Ryujinx):
 //   stick izquierdo WASD (F lo aprieta) · cruceta flechas · A Z · B X · X C · Y V
@@ -139,7 +140,10 @@ static void lifo_push(uint8_t *lifo, uint64_t buttons, int lx, int ly, int rx, i
     __atomic_store_n((uint64_t *)(lifo + 0x18), count < LIFO_ENTRIES ? count + 1 : LIFO_ENTRIES, __ATOMIC_RELEASE);
 }
 
-static int clamp_axis(int v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
+static int clamp_axis(int v) {
+    v = v > 32767 ? 32767 : v < -32767 ? -32767 : v;
+    return v > -4096 && v < 4096 ? 0 : v;
+}
 
 static void publish(void) {
     pthread_mutex_lock(&lock);

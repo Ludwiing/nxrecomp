@@ -126,6 +126,9 @@ int main(void) {
     assert(game_sees_a(mem));
     SDL_Event axis = {.type = SDL_EVENT_GAMEPAD_AXIS_MOTION};
     axis.gaxis.axis = SDL_GAMEPAD_AXIS_LEFTX;
+    axis.gaxis.value = 1024;
+    nx_input_event(&axis);
+    assert(game_left_x(mem) == 0); // El ruido de reposo no debe mover al jugador.
     axis.gaxis.value = 12345;
     nx_input_event(&axis);
     assert(game_left_x(mem) == 12345);

@@ -1263,6 +1263,8 @@ static void emit_tld4(T *t, int scalar) {
     Srcs s = {(int)G(SrcA), (int)G(SrcB)};
     char *c[3], *layer = NULL, *ref = NULL;
     int type = NX_TEX_2D, nc = 2, mask = 15;
+    char *off_reg = NULL;
+    int toff = 0;
     if (scalar) {
         mask = texs_mask[G(Dest2) == 255 ? 0 : 1][4];
         if (t->op == MXOP_Tld4sF16) {
@@ -1272,7 +1274,7 @@ static void emit_tld4(T *t, int scalar) {
         int dc = G(Dc) == 1, off = G(Aoffi) == 1;
         c[0] = nextA(t, &s);
         c[1] = dc || off ? nextA(t, &s) : nextB(t, &s);
-        if (off) nextB(t, &s), red(t, "TLD4S con desplazamiento");
+        if (off) { off_reg = nextB(t, &s); toff = 1; }
         if (dc) ref = nextB(t, &s);
     } else {
         if (t->op == MXOP_Tld4B) {
@@ -1284,15 +1286,36 @@ static void emit_tld4(T *t, int scalar) {
         type = tex_type_dim(G(Dim), &nc, &array);
         if (array) layer = nextA(t, &s);
         for (int i = 0; i < nc; i++) c[i] = nextA(t, &s);
-        if (G(Toff) != 0) nextB(t, &s), red(t, "TLD4 con desplazamiento");
+        toff = (int)G(Toff);
+        if (toff != 0) off_reg = nextB(t, &s);
         if (G(Dc) == 1) ref = nextB(t, &s);
         mask = (int)G(WMask);
     }
     if (ref) type |= NX_TEX_SHADOW;
     char *smp = tex_sampler(t, t->op == MXOP_Tld4B ? t->tld4_handle : G(TidB), type);
     char *coords = tex_coords(t, type & 15, c, nc, layer, NULL);
-    char *v = ref ? S(t, "textureGather(%s, %s, %s)", smp, coords, F(t, ref))
-                  : S(t, "textureGather(%s, %s, %d)", smp, coords, (int)(G(TexComp) & 3));
+    char *v;
+    int comp = (int)(G(TexComp) & 3);
+    if (toff == 2 && off_reg) {
+        // PTP (per-texel perturbation): 4 gathers individuales, uno por texel con su propio offset
+        char *r = ref ? F(t, ref) : NULL;
+        for (int k = 0; k < 4; k++) {
+            int bx = k * 8, by = k * 8 + 4;
+            char *oiv = S(t, "ivec2(bitfieldExtract(int(%s), %d, 4), bitfieldExtract(int(%s), %d, 4))", off_reg, bx, off_reg, by);
+            char *gk = r ? S(t, "textureGatherOffset(%s, %s, %s, %s).%c", smp, coords, oiv, r, "xyzw"[k])
+                         : S(t, "textureGatherOffset(%s, %s, %s, %d).%c", smp, coords, oiv, comp, "xyzw"[k]);
+            L(t, "float _ptp%d = %s;", k, gk);
+        }
+        v = S(t, "vec4(_ptp0, _ptp1, _ptp2, _ptp3)");
+    } else if (toff == 1 && off_reg) {
+        // AOFFI: un solo offset para todo el gather
+        char *oiv = S(t, "ivec2(bitfieldExtract(int(%s), 0, 4), bitfieldExtract(int(%s), 4, 4))", off_reg, off_reg);
+        v = ref ? S(t, "textureGatherOffset(%s, %s, %s, %s)", smp, coords, oiv, F(t, ref))
+                : S(t, "textureGatherOffset(%s, %s, %s, %d)", smp, coords, oiv, comp);
+    } else {
+        v = ref ? S(t, "textureGather(%s, %s, %s)", smp, coords, F(t, ref))
+                : S(t, "textureGather(%s, %s, %d)", smp, coords, comp);
+    }
     int dest_of[4];
     if (scalar) {
         int dd[4], seq[4];
@@ -1475,7 +1498,7 @@ static void emit_ldst_shared(T *t, int store) {
 // Operación atómica sobre `ref` (un uint de memoria) con el valor `v`; deja el valor viejo en `old`.
 static void atomico(T *t, const char *ref, int op, int sgn, int flt, const char *v) {
     if (flt && op == 0) { // suma de floats: CAS en bucle
-        L(t, "uint old = %s; for (;;) { uint nv = floatBitsToUint(uintBitsToFloat(old) + uintBitsToFloat(%s)); uint got = atomicCompSwap(%s, old, nv); if (got == old) break; old = got; }", ref, v, ref);
+        L(t, "uint old = %s; for (int _i = 0; _i < 1024; _i++) { uint nv = floatBitsToUint(uintBitsToFloat(old) + uintBitsToFloat(%s)); uint got = atomicCompSwap(%s, old, nv); if (got == old) break; old = got; }", ref, v, ref);
         return;
     }
     switch (op) {
@@ -1490,11 +1513,11 @@ static void atomico(T *t, const char *ref, int op, int sgn, int flt, const char 
             L(t, "uint old = atomic%s(%s, %s);", op == 1 ? "Min" : "Max", ref, v);
             return;
         }
-        L(t, "uint old = %s; for (;;) { uint nv = uint(%s(int(old), int(%s))); uint got = atomicCompSwap(%s, old, nv); if (got == old) break; old = got; }",
+        L(t, "uint old = %s; for (int _i = 0; _i < 1024; _i++) { uint nv = uint(%s(int(old), int(%s))); uint got = atomicCompSwap(%s, old, nv); if (got == old) break; old = got; }",
           ref, op == 1 ? "min" : "max", v, ref);
         return;
     case 3: case 4: // INC / DEC con tope
-        L(t, "uint old = %s; for (;;) { uint nv = %s; uint got = atomicCompSwap(%s, old, nv); if (got == old) break; old = got; }", ref,
+        L(t, "uint old = %s; for (int _i = 0; _i < 1024; _i++) { uint nv = %s; uint got = atomicCompSwap(%s, old, nv); if (got == old) break; old = got; }", ref,
           op == 3 ? S(t, "old >= %s ? 0u : old + 1u", v) : S(t, "(old == 0u || old > %s) ? %s : old - 1u", v, v), ref);
         return;
     }

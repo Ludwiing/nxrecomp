@@ -119,7 +119,20 @@ static uint64_t hilos_vivos(void) {
 // host (nx_core_away). El modelo es el de totk-pc-recomp (docs/architecture.md, "Threads and cores").
 // Válvula: un bucle de espera activa no llama a ninguna SVC, así que el que espera un núcleo no puede quitárselo; tras
 // un plazo corre igual (sin núcleo) en lugar de colgar el juego. NX_NUCLEOS_LIBRES=1 desactiva todo el modelo.
-#define NUM_CORES 4
+#define NUM_CORES 8   // tope de las tablas; los que el juego ve son num_cores()
+// La Switch da 4 núcleos al proceso; la Switch 2, 6 (núcleos 0 a 5). Donkey Kong Bananza fija sus trabajadores con
+// máscaras 0x10 y 0x20: con solo 4 núcleos esas máscaras se descartaban, 27 hilos quedaban en el núcleo 0 creyendo
+// tenerlo en exclusiva, y los datos por núcleo de Havok (sin mutex) se corrompían a los ~25 s.
+static int num_cores(void) {
+    static int n;
+    if (!n) {
+        const char *p = getenv("NX_PLATAFORMA");
+        n = p && !strcmp(p, "switch2") ? 6 : 4;
+    }
+    return n;
+}
+static int core_ok(int k) { return k >= 0 && k < num_cores(); }
+static int main_core(void) { return core_ok(nx_main_core) ? nx_main_core : 0; }
 #define SENAL_TRAS_NS 250000ull         // el que espera pide por señal el núcleo de uno peor (preferencia asíncrona)
 #define VALVULA_MEJOR_NS 20000000ull    // último recurso si el peor sigue sin ceder (dentro del runtime, en un spin lock)
 #define VALVULA_IGUAL_NS 5000000000ull  // igual o peor prioridad: en Horizon también esperaría; solo contra un cuelgue
@@ -160,9 +173,9 @@ static void core_take(KThread *t) {
         int cand[2 + NUM_CORES], n = 0, k = -1;
         cand[n++] = t->core;
         cand[n++] = t->last_vcore;
-        for (int j = 0; j < NUM_CORES; j++) cand[n++] = j;
+        for (int j = 0; j < num_cores(); j++) cand[n++] = j;
         for (int j = 0; j < n && k < 0; j++)
-            if (cand[j] >= 0 && cand[j] < NUM_CORES && (t->mask >> cand[j] & 1) && !holder[cand[j]] &&
+            if (core_ok(cand[j]) && (t->mask >> cand[j] & 1) && !holder[cand[j]] &&
                 core_best_waiter(cand[j]) == t)
                 k = cand[j];
         if (k >= 0) {
@@ -178,7 +191,11 @@ static void core_take(KThread *t) {
                 peor = holder[j];
         // El peor está dentro del runtime (un envío a la GPU, un pipeline que se compila): no ejecuta código del juego,
         // así que su núcleo pasa al mejor ya, como con la interrupción de Horizon; al volver al juego lo pide otra vez.
-        if (peor && peor->en_host_k && peor->vcore >= 0) {
+        // Pero no a un hilo fijado (disable_count en TLR+0x100, un spin lock o sección por núcleo del SDK o del
+        // juego): Horizon no lo desaloja ni lo cambia de núcleo. Quitárselo durante una SVC corta (por ejemplo
+        // GetCurrentProcessorNumber dentro de un asignador con montones por núcleo) dejaba a dos hilos en el mismo
+        // montón sin candado.
+        if (peor && peor->en_host_k && peor->vcore >= 0 && !*(volatile uint16_t *)(uintptr_t)(peor->tls + 0x100)) {
             holder[peor->vcore] = NULL;
             peor->vcore = -1;
             peor->robado = 1;
@@ -204,8 +221,10 @@ static void core_take(KThread *t) {
                         (unsigned long long)(espera / 1000000));
                 for (int j = 0; j < NUM_CORES; j++)
                     if (holder[j])
-                        fprintf(stderr, " %d=hilo %llu (prioridad %d, pc %#llx)", j, (unsigned long long)holder[j]->id,
-                                holder[j]->priority, (unsigned long long)holder[j]->ctx->x[30]);
+                        fprintf(stderr, " %d=hilo %llu (prioridad %d, pc %#llx, en runtime %d, aviso %d, TLR+100 %#x)", j,
+                                (unsigned long long)holder[j]->id, holder[j]->priority,
+                                (unsigned long long)holder[j]->ctx->x[30], holder[j]->en_host_k, holder[j]->preempt,
+                                *(volatile uint16_t *)(uintptr_t)(holder[j]->tls + 0x100));
                 fprintf(stderr, "\n");
             }
             break;   // válvula: sigue sin núcleo (vcore -1); vuelve a pedirlo en su próxima SVC que bloquee
@@ -393,7 +412,7 @@ KThread *nx_kernel_main_thread(void) {
     pthread_mutex_lock(&G);
     KThread *t = thread_new();
     t->priority = nx_main_priority ? nx_main_priority : 44; // prioridad y núcleo del hilo principal: del NPDM
-    t->core = nx_main_core >= 0 && nx_main_core < 4 ? nx_main_core : 0;
+    t->core = main_core();
     t->mask = 1ull << t->core;
     t->state = TS_RUNNING;
     t->handle = nx_handle_new(KO_THREAD, t, 1);
@@ -409,6 +428,42 @@ KThread *nx_kernel_main_thread(void) {
     return t;
 }
 KThread *nx_current_thread(void) { return cur; }
+
+// Anillos de ejecución de TODOS los hilos al cerrar: el hilo que escribe el dato malo puede ser distinto
+// del que falla después. Se vuelcan sin tomar cerraduras (estamos dentro del manejador de señal).
+void nx_volcar_anillos(void) {
+    for (int k = 0; k < MAX_THREADS; k++) {
+        KThread *t = threads[k];
+        if (!t || !t->ctx || !t->ctx->ring_head) continue;
+        Ctx *c = t->ctx;
+        uint32_t h = c->ring_head & (NX_TRACE_RING - 1);
+        fprintf(stderr, "[nxrt] anillo hilo %llu (%d entradas):\n", (unsigned long long)t->id, NX_TRACE_RING);
+        for (uint32_t j = 0; j < NX_TRACE_RING; j++) {
+            uint32_t i = (h + 1 + j) & (NX_TRACE_RING - 1);
+            typeof(c->ring[0]) *e = &c->ring[i];
+            if (!e->pc) continue;
+            fprintf(stderr, "  [%02u] pc=%#llx lr=%#llx x0=%#llx x1=%#llx x2=%#llx x3=%#llx sp=%#llx\n", j,
+                    (unsigned long long)e->pc, (unsigned long long)e->lr, (unsigned long long)e->x0,
+                    (unsigned long long)e->x1, (unsigned long long)e->x2, (unsigned long long)e->x3,
+                    (unsigned long long)e->sp);
+        }
+    }
+}
+
+// Diagnóstico de un cierre: el TLS estático de cada hilo vivo (TPIDR_EL0 y sus primeras palabras). Dos hilos con el
+// mismo puntero en una palabra por hilo (el asignador de Havok va en TP+0x18) comparten lo que debía ser propio.
+void nx_volcar_tls(void) {
+    for (int k = 0; k < MAX_THREADS; k++) {
+        KThread *t = threads[k];
+        if (!t || t->state == TS_EXITED || !t->ctx) continue;
+        uint64_t w[4] = {0};
+        int ok = nx_leer_seguro(t->ctx->tpidr + 0x10, w, sizeof w);
+        fprintf(stderr, "[tls] hilo %llu prio %d máscara %#llx núcleo %d tp=%#llx%s +10=%#llx +18=%#llx +20=%#llx\n",
+                (unsigned long long)t->id, t->priority, (unsigned long long)t->mask, t->vcore,
+                (unsigned long long)t->ctx->tpidr, ok ? "" : " (ilegible)", (unsigned long long)w[0],
+                (unsigned long long)w[1], (unsigned long long)w[2]);
+    }
+}
 
 // El hilo principal del juego corre en un pthread propio (el principal del proceso es la ventana).
 void nx_kernel_adopt(KThread *t) {
@@ -664,7 +719,10 @@ static void reacquire(KThread *t) {
         if (!(v & WAITERS) &&
             !__atomic_compare_exchange_n(u32p(addr), &v, v | WAITERS, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             continue;
-        KThread *owner = nx_handle_get(v & ~WAITERS, KO_THREAD);
+        // La palabra del mutex lleva el tag del dueño: handle en los SDK viejos, ID de hilo (TLS) en los de
+        // Switch 2. Con solo el handle, el que despierta de la condición volvía con R_INVALID_HANDLE y sin el
+        // mutex, y dos hilos entraban a la vez a la sección crítica.
+        KThread *owner = thread_by_handle_or_id(v & ~WAITERS);
         if (!owner) {
             wake(t, R_INVALID_HANDLE);
             return;
@@ -937,6 +995,18 @@ static int range_free(uint64_t addr, uint64_t size) {
 
 void nx_memory_init(void) {
     reserve(NX_HEAP_BASE, heap_limit(), "el heap", 1);
+    // Colchón de ceros entre el heap y la región alias: punteros corruptos del allocator
+    // (Havok) que caen aquí leen 0 (= NULL en la freelist) en vez de SIGSEGV.
+    {
+        uint64_t pad_start = NX_HEAP_BASE + heap_limit();
+        uint64_t pad_end = NX_ALIAS_BASE;
+        if (pad_end > pad_start) {
+            void *p = mmap((void *)(uintptr_t)pad_start, pad_end - pad_start,
+                           PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p == MAP_FAILED)
+                fprintf(stderr, "[nxrt] no pude mapear colchón heap-alias: %s\n", strerror(errno));
+        }
+    }
     reserve(NX_ALIAS_BASE, NX_ALIAS_SIZE, "la región alias", 1);
     reserve(NX_STACK_BASE, NX_STACK_SIZE, "la región de pilas", 0);
     for (int k = 0; k < nx_nmodules; k++) {
@@ -1042,7 +1112,7 @@ static uint64_t ticks_de_hilo(KThread *t) {
     struct timespec ts;
     if (!t || pthread_getcpuclockid(t->pthread ? t->pthread : pthread_self(), &reloj) || clock_gettime(reloj, &ts)) return 0;
     uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    return ns / 625 * 12 + ns % 625 * 12 / 625;
+    return nx_ticks_de_ns(ns);
 }
 
 static uint64_t program_id(void) {
@@ -1059,7 +1129,7 @@ static int is_switch2_runtime(void) {
 static uint32_t get_info(uint32_t id, uint32_t h, uint64_t sub, uint64_t *out) {
     static uint8_t contexto_excepcion[0x1000]; // el SDK escribe ahí (+0x1C0) al instalar su manejador
     switch (id) {
-    case 0: *out = 0xF; return R_OK_;                        // núcleos permitidos
+    case 0: *out = (1ull << num_cores()) - 1; return R_OK_;                        // núcleos permitidos
     case 1: *out = 0x3FFFFFFFFFFFFFFFull; return R_OK_;      // prioridades permitidas
     // Switch 2's VAMM allocator occupies the upper half of the reserved alias
     // range; the game's physical-memory alias allocator owns the lower half.
@@ -1114,7 +1184,7 @@ static uint32_t get_info(uint32_t id, uint32_t h, uint64_t sub, uint64_t *out) {
         *out = vivos < LIMITE_HILOS ? LIMITE_HILOS - vivos : 0;
         return R_OK_;
     }
-    case 0xF0000002u: *out = nx_now_ns() * 12 / 625; return R_OK_; // ticks del hilo
+    case 0xF0000002u: *out = nx_ticks_de_ns(nx_now_ns()); return R_OK_; // ticks del hilo
     }
     (void)h;
     fprintf(stderr, "[RED] GetInfo(%u, 0x%x, %llu) no implementado\n", id, h, (unsigned long long)sub);
@@ -1227,6 +1297,34 @@ static void svc(Ctx *c, uint32_t imm) {
                 cur->thread_type ? ld32(cur->thread_type + 0x1b0) : 0,
                 (unsigned long long)ld64(cur->tls + 0x1f8),
                 (unsigned long long)ld64(c->tpidr + 0x1f8));
+    if (imm == 0x80) {
+        uint64_t addr = x[0], size = x[1];
+        if ((addr | size) & 0xFFF || !size) { x[0] = R_INVALID_SIZE; return; }
+        pthread_mutex_lock(&G);
+        void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) {
+            mprotect((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE);
+            p = (void *)(uintptr_t)addr;
+        }
+        region_add(addr, size, 0x0B, 0x3);
+        pthread_mutex_unlock(&G);
+        static int n80;
+        if (++n80 <= 10)
+            fprintf(stderr, "[nxrt] svc 0x80 MapProcessMemory 0x%llx size=0x%llx → %s\n",
+                    (unsigned long long)addr, (unsigned long long)size,
+                    p == (void *)(uintptr_t)addr ? "OK" : "fallback");
+        x[0] = R_OK_;
+        return;
+    }
+    if (imm >= 0x81) {
+        static uint64_t svc2_vistas;
+        if (++svc2_vistas <= 10)
+            fprintf(stderr, "[nxrt] svc 0x%x (Switch 2) stub: x0=0x%llx x1=0x%llx x2=0x%llx → OK\n",
+                    imm, (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2]);
+        x[0] = R_OK_;
+        return;
+    }
     switch (imm) {
     case 0x01: x[0] = set_heap_size(x[1], &out); x[1] = out; return;
     case 0x02: case 0x03: x[0] = R_OK_; return;          // permisos y atributos de memoria
@@ -1243,15 +1341,15 @@ static void svc(Ctx *c, uint32_t imm) {
         t->ctx->sp = x[3];
         t->priority = (int)(uint32_t)x[4];
         // Núcleo -2: el del proceso (NPDM). Horizon crea el hilo con afinidad solo a su núcleo ideal.
-        t->core = (int32_t)x[5] >= 0 && (int32_t)x[5] < 4 ? (int)x[5] : (nx_main_core >= 0 && nx_main_core < 4 ? nx_main_core : 0);
+        t->core = core_ok((int32_t)x[5]) ? (int)x[5] : main_core();
         t->mask = 1ull << t->core;
         t->state = TS_CREATED;
         t->handle = nx_handle_new(KO_THREAD, t, 1);
         *(uint32_t *)(uintptr_t)(t->tls + 0x110) = (uint32_t)t->id; // id del kernel (GetThreadId), no el handle: nxnative threads.md, SDK 22
         if (getenv("NX_TRACE_THREAD_CREATE"))
-            fprintf(stderr, "[thread] create tid=%llu handle=%#x entry=%#llx arg=%#llx prio=%d core=%d mask=%#llx\n",
+            fprintf(stderr, "[thread] create tid=%llu handle=%#x entry=%#llx arg=%#llx prio=%d core=%d (pedido %d) mask=%#llx\n",
                     (unsigned long long)t->id, t->handle, (unsigned long long)t->entry,
-                    (unsigned long long)t->ctx->x[0], t->priority, t->core, (unsigned long long)t->mask);
+                    (unsigned long long)t->ctx->x[0], t->priority, t->core, (int32_t)x[5], (unsigned long long)t->mask);
         pthread_mutex_unlock(&G);
         x[0] = t->handle ? R_OK_ : R_OUT_OF_RES;
         x[1] = t->handle;
@@ -1320,9 +1418,12 @@ static void svc(Ctx *c, uint32_t imm) {
         if (!t && !x[0]) t = cur;
         int32_t ideal = (int32_t)x[1];
         if (!t) { x[0] = R_INVALID_HANDLE; return; }
-        if (ideal == -2) ideal = nx_main_core >= 0 && nx_main_core < 4 ? nx_main_core : 0;
-        if (ideal >= 0 && ideal < 4) t->core = ideal;
-        if (x[2] & 0xF) t->mask = x[2] & 0xF;
+        if (ideal == -2) ideal = main_core();
+        if (getenv("NX_TRACE_THREAD_CREATE"))
+            fprintf(stderr, "[thread] mask tid=%llu ideal=%d mask=%#llx\n", (unsigned long long)t->id, ideal, (unsigned long long)x[2]);
+        if (core_ok(ideal)) t->core = ideal;
+        uint64_t todos = (1ull << num_cores()) - 1;
+        if (x[2] & todos) t->mask = x[2] & todos;
         if (!(t->mask >> t->core & 1)) t->core = __builtin_ctzll(t->mask);   // como Horizon: el ideal pasa a la máscara
         if (t == cur && t->vcore >= 0 && !(t->mask >> t->vcore & 1)) { core_give(t); core_take(t); } // a un núcleo permitido
         x[0] = R_OK_;
@@ -1332,8 +1433,8 @@ static void svc(Ctx *c, uint32_t imm) {
                  // esperan que coincida con su máscara), si no, el del host
         int cpu = cur && cur->vcore >= 0 ? cur->vcore                     // el núcleo virtual que tiene
                 : cur && cur->last_vcore >= 0 ? cur->last_vcore
-                : cur && cur->core >= 0 && cur->core < 4 ? cur->core : sched_getcpu();
-        x[0] = (uint64_t)(cpu < 0 ? 0 : cpu % 4);
+                : cur && core_ok(cur->core) ? cur->core : sched_getcpu();
+        x[0] = (uint64_t)(cpu < 0 ? 0 : cpu % num_cores());
         return;
     }
     case 0x11: case 0x12: case 0x17: { // SignalEvent, ClearEvent, ResetSignal
@@ -1365,7 +1466,8 @@ static void svc(Ctx *c, uint32_t imm) {
             x[0] = s ? R_INVALID_SIZE : R_INVALID_HANDLE;
             return;
         }
-        int fixed = in_stack_region(x[1], x[2]) && range_free(x[1], x[2]); // sobre la reserva
+        int in_guest = (x[1] >= NX_HEAP_BASE && x[1] + x[2] <= NX_STACK_BASE + NX_STACK_SIZE);
+        int fixed = in_guest; // el huésped gestiona su mapa: sobrescribir la reserva
         void *p = mmap((void *)(uintptr_t)x[1], x[2], PROT_READ | PROT_WRITE,
                        MAP_SHARED | (fixed ? MAP_FIXED : MAP_FIXED_NOREPLACE), s->fd, 0);
         if (p != (void *)(uintptr_t)x[1]) {
@@ -1505,6 +1607,17 @@ static void svc(Ctx *c, uint32_t imm) {
             }
         }
         nx_pila_invitado(c);
+        {
+            static int sobrevivir_break = -1;
+            if (sobrevivir_break < 0) sobrevivir_break = getenv("NX_SOBREVIVIR_SIGSEGV") != NULL;
+            if (sobrevivir_break) {
+                static int n_break;
+                if (++n_break <= 20)
+                    fprintf(stderr, "[nxrt] svcBreak %s #%d sobrevivido (NX_SOBREVIVIR_SIGSEGV)\n", nombre, n_break);
+                fflush(stderr);
+                return;
+            }
+        }
         fprintf(stderr, "[nxrt] svcBreak %s: el proceso termina con código 1\n", nombre);
         _exit(1);
     }

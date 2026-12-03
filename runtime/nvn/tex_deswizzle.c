@@ -12,6 +12,7 @@
 // Switch 2 (NX_PLATAFORMA=switch2, que pone NX2Linux): el mismo GOB con los bits 5 y 6 de la dirección intercambiados,
 // es decir (x%32/16) va a +64 y el bit bajo de (y%8/2) a +32. El resto (bloques, niveles) es igual.
 #include "tex.h"
+#include "host.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -119,7 +120,7 @@ int nvn_texels_box(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_
         if (stride < row || x + (size_t)wb > row || y + (uint64_t)h > nrows) return -1;
         for (uint32_t r = 0; r < h; r++) {
             uint8_t *p = st + (size_t)(y + r) * stride + x, *q = ln + r * pitch;
-            if (to_linear) memcpy(q, p, wb); else memcpy(p, q, wb);
+            if (to_linear) memcpy(q, p, wb); else rt_diag_write("textura lineal", (uint64_t)(uintptr_t)p, wb), memcpy(p, q, wb);
         }
         return 0;
     }
@@ -132,7 +133,7 @@ int nvn_texels_box(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_
             uint32_t xb = x + i, n = 16 - xb % 16;   // contiguous up to the end of its 16-byte segment
             if (n > wb - i) n = wb - i;
             uint8_t *p = st + base + nvn_bl_offset(xb, y + r, z, row_bytes, nrows, th, td);
-            if (to_linear) memcpy(q + i, p, n); else memcpy(p, q + i, n);
+            if (to_linear) memcpy(q + i, p, n); else rt_diag_write("textura block-linear", (uint64_t)(uintptr_t)p, n), memcpy(p, q + i, n);
             i += n;
         }
     }

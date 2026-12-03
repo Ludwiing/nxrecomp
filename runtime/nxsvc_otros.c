@@ -54,7 +54,7 @@ static const StubDef stubs[] = {
     {"IParentalControlService", {{1031, 0}, {1451, EVENTO}, {1457, EVENTO}, {1473, EVENTO}}},
     {"olsc:u", {{0}}},
     {"npns:u", {{0}}},
-    {"ssl", {{0, OBJETO, "ISslContext"}}},
+    {"ssl", {{0, OBJETO, "ISslContext"}}}, {"ssl:s", {{0, OBJETO, "ISslContext"}}},
     {"ISslContext", {{0}}},
     // contenido descargado por el sistema (bcat): no hay nada
     {"bcat:u", {{0, OBJETO, "IBcatService"}, {1, OBJETO, "IDeliveryCacheStorageService"}, {2, OBJETO, "IDeliveryCacheStorageService"}}},
@@ -99,7 +99,7 @@ static const StubDef stubs[] = {
     {"aoc:u", {{0}}},
     // Nombrados por el SDK de juegos grandes (Tears of the Kingdom): los que una aplicación casi nunca usa.
     {"acc:aa", {{0}}}, {"auddev", {{0}}}, {"audrec:u", {{0}}}, {"btm:u", {{0}}}, {"hid:dbg", {{0}}},
-    {"hid:sys", {{0}}}, {"hidbus", {{0}}}, {"lbl", {{0}}}, {"nim:eca", {{0}}}, {"nsd:u", {{0}}},
+    {"hid:sys", {{0}}}, {"hidbus", {{0}}}, {"lbl", {{0}}}, {"nim:eca", {{0}}}, {"nsd:u", {{0}}}, {"nsd:a", {{0}}},
     {"IPurchaseEventManager", {{0, EVENTO}, {1, ERROR, 0, 0x6A9Cu}}},
 };
 
@@ -508,8 +508,44 @@ static uint32_t especial(const StubDef *d, NxRequest *r, int *hecho) {
 
 static const StubDef fatal_def = {"fatal:u", {{0}}};
 
+// StreamPlay's offline startup contract, decoded from SDK20 in Bananza:
+// factory 0 takes a u32 interface version; user 1 takes two u8 enums and a
+// u32 player count, returning a u32 workspace size. User 300 returns a copied
+// event and 16 bytes of initial state. No stream means no workspace or events.
+// shortcut: hosting/joining streams is unsupported; unknown commands fail.
+static uint32_t streamplay_user(ServiceObject *self, NxRequest *r) {
+    (void)self;
+    fprintf(stderr, "[stpl] usuario cmd=%u in=%u\n", r->cmd, r->in_size);
+    switch (r->cmd) {
+    case 1:
+        if (r->in_size < 8) return R_COMANDO_DESCONOCIDO;
+        nx_out32(r, 0);
+        return OK;
+    case 300: {
+        KEvent *event;
+        nx_out_copy_handle(r, nx_event_new(&event));
+        const uint8_t idle[16] = {0};
+        nx_out_bytes(r, idle, sizeof idle);
+        return OK;
+    }
+    default:
+        fprintf(stderr, "[stpl] comando no implementado: %u\n", r->cmd);
+        return R_COMANDO_DESCONOCIDO;
+    }
+}
+
+static uint32_t streamplay_factory(ServiceObject *self, NxRequest *r) {
+    (void)self;
+    fprintf(stderr, "[stpl] factoría cmd=%u in=%u version=%u\n", r->cmd, r->in_size,
+            r->in_size >= 4 ? nx_in32(r, 0) : 0);
+    if (r->cmd != 0 || r->in_size < 4 || nx_in32(r, 0) != 3) return R_COMANDO_DESCONOCIDO;
+    nx_out_object(r, nx_object("IStreamPlayUserService", streamplay_user, NULL));
+    return OK;
+}
+
 // Lo que sm: no encuentra en su tabla propia se busca aquí.
 ServiceObject *nx_servicio_otro(const char *nombre) {
+    if (!strcmp(nombre, "stpl:u")) return nx_object(nombre, streamplay_factory, NULL);
     if (!strcmp(nombre, "pl:u") || !strcmp(nombre, "pl:s")) return nx_object(nombre, pl, NULL);
     if (!strcmp(nombre, "ldr:ro")) return nx_object(nombre, nx_ldr_ro, NULL);
     if (!strcmp(nombre, "csrng")) return nx_object(nombre, csrng, NULL);

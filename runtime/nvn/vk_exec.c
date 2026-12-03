@@ -865,6 +865,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         const void *a = nvn_op_payload(h);
         switch (h->op) {
         case OP_END: return;
+        case OP_FENCE_SYNC: break;
         case OP_BEGIN: break;
         case OP_JUMP: h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target; continue;
         case OP_CALL:
@@ -940,8 +941,8 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         case OP_RASTER_DISCARD: ex->pipe.raster_discard = ((const p_flag *)a)->value != 0; break;
         case OP_PRIM_RESTART: ex->prim_restart = *(const p_prim_restart *)a; break;
         case OP_COPY_STRIDE: ex->copy_stride = ((const p_copy_stride *)a)->stride; break;
-        case OP_SET_TEX_POOL: ex->tex_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++; break;
-        case OP_SET_SAMP_POOL: ex->samp_pool = ((const p_set_pool *)a)->pool; break;
+        case OP_SET_TEX_POOL: ex->tex_pool = ((const p_set_pool *)a)->pool; nvn_dpool_bind(ex->tex_pool, 0); ex->tex_serial++; break;
+        case OP_SET_SAMP_POOL: ex->samp_pool = ((const p_set_pool *)a)->pool; nvn_dpool_bind(ex->samp_pool, 1); break;
         case OP_BARRIER: vk_exec_barrier(ex); break;
         case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_UPDATE_UB: case OP_DRAW_IDX_IND: case OP_DISPATCH_IND:
             if (h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND) vk_exec_frame.draws_seen++, split_draws++;

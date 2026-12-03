@@ -249,7 +249,8 @@ class Juego:
         if not self.datos["pasos"].get(clave):
             return False
         if motor_especial(self):
-            return True
+            # una fecha vieja (p. ej. del camino genérico) no prueba que el motor dejó su ejecutable
+            return clave != "compilar" or os.path.exists(self.ejecutable)
         if clave == "recompilar":
             # El marcador de juego.json puede sobrevivir a una carpeta C incompleta
             # (por ejemplo, si se cerró NX2Linux a mitad de la escritura). Sin estos
@@ -790,7 +791,8 @@ class Construccion:
             raise Cancelado()
         self.log.write("$ " + " ".join(cmd) + "\n")
         env = dict(os.environ, PYTHONUNBUFFERED="1", **(entorno or {}))
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        # nice: la compilación ocupa todos los núcleos; sin esto la ventana (y el escritorio) dejan de responder.
+        self.proc = subprocess.Popen(["nice", "-n", "10", *cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
                                      errors="replace", bufsize=1, cwd=cwd, start_new_session=True)
         frac = 0.0
         ultimas = []
@@ -1128,6 +1130,8 @@ def entorno_juego(j):
     env["NX_PISTAS"] = os.path.join(j.carpeta, "pistas.txt")
     env["NX_VOLCAR_NRO"] = carpeta_modulos_ro(j)
     env["NX_TITULO"] = j.nombre
+    if j.id.lower() == "0400d4201c6ea000":
+        env["TOTK_PIPE_SKIP"] = "off"
     # La bajada SM86 propia necesita el traductor Python. Los juegos viven
     # fuera del repositorio, así que el runtime no puede descubrirlo junto al
     # ejecutable; la configuración específica del juego aún puede sustituirlo.

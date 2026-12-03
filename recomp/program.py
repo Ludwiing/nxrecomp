@@ -412,6 +412,13 @@ class Program:
                         if bits(word, 31, 22) == 0b1001000100 and bits(word, 9, 5) == insn.adrp_reg:
                             refs.append(insn.ref + bits(word, 21, 10))
                             break
+                        # ADRP + LDR x, [reg, #imm]: los límites salen de la GOT (ya reubicada).
+                        if bits(word, 31, 22) == 0b1111100101 and bits(word, 9, 5) == insn.adrp_reg:
+                            slot = insn.ref + 8 * bits(word, 21, 10)
+                            g = self.module_at(slot)
+                            if g is not None and slot + 8 <= g.base + g.img.size:
+                                refs.append(g.u64(slot - g.base))
+                            break
                 found_lo |= array_lo in refs
                 found_hi |= array_hi in refs
                 if found_lo and found_hi:

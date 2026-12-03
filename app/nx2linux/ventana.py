@@ -437,7 +437,7 @@ class Ventana(Adw.ApplicationWindow):
             pass
         # Saltó a código que no estaba recompilado, o armó y quiso cargar un módulo (nn::ro) que todavía no se
         # tradujo: NX2Linux lo anotó o lo guardó; recompilar lo incluye.
-        if motor.pistas_nuevas(juego) > 0 or motor.modulos_ro_nuevos(juego) > 0:
+        if not motor.motor_especial(juego) and (motor.pistas_nuevas(juego) > 0 or motor.modulos_ro_nuevos(juego) > 0):
             d = Adw.AlertDialog(heading=f"{juego.nombre} necesita recompilarse",
                                 body="El juego llegó a código que la recompilación no había visto. NX2Linux "
                                      "lo guardó; al recompilar lo incluye y el juego pasa de ese punto.")

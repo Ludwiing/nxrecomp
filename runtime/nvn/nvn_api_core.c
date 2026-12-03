@@ -22,7 +22,6 @@
 #define DEV_MAGIC MAGIC('D', 'E', 'V', 0)
 #define QUEUE_MAGIC MAGIC('Q', 'U', 'E', 'U')
 #define BUF_MAGIC MAGIC('B', 'U', 'F', 0)
-#define SYNC_MAGIC MAGIC('S', 'Y', 'N', 'C')
 #define EVENT_MAGIC MAGIC('E', 'V', 'N', 'T')
 
 // ---------- shared helpers (nvn_api.h)
@@ -632,6 +631,7 @@ NVN_API(nvnQueueSubmitCommands) {
         nvn_submit_prepare(h, n);
         f = gfx_backend()->submit(h, n);
     }
+    nvn_recorded_fences(h, n, f);
     uint64_t prev = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&lod_fence[no % LOD_RING], f, __ATOMIC_RELAXED);

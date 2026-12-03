@@ -43,8 +43,9 @@ int main(void) {
     struct timespec ts = {0, 150 * 1000000}; // > 17 muestreos: el LIFO ya dio la vuelta
     nanosleep(&ts, NULL);
 
-    const uint8_t *fullkey = mem + NPAD_BASE + ST_FULLKEY_LIFO;
-    const uint8_t *handheld = mem + NPAD_BASE + 8 * NPAD_STRIDE + ST_HANDHELD_LIFO;
+    // Direcciones del SDK (Mario Tennis Fever y DK Bananza), no las constantes del runtime: si cambian, falla aquí.
+    const uint8_t *fullkey = mem + 0x9A00 + 0x28;
+    const uint8_t *handheld = mem + 0x31A00 + 0x378;
     uint8_t out[ENTRIES][0x28];
     for (int round = 0; round < 200; round++) {
         // GetNpadState (una entrada, lo que usa el juego) y GetNpadStates de 16/17 entradas.
@@ -62,7 +63,7 @@ int main(void) {
         memcpy(&seq, e, 8);
         memcpy(&st, e + 8, 8);
         assert(!(seq & 1) ? seq == st * 2 : 1);
-        assert(*(const uint32_t *)(mem + NPAD_BASE + ST_STYLE) == 1);
+        assert(*(const uint32_t *)(mem + 0x9A00) == 1);
         nanosleep(&(struct timespec){0, 1000000}, NULL);
     }
     puts("HID npad LIFO: the Switch 2 SDK seqlock reader finishes for 1, 16 and 17 states: PASS");

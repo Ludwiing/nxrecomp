@@ -26,6 +26,7 @@
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "nvn2_program.h"
+#include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
@@ -39,6 +40,8 @@
                               // 1408 pcss and 1424 shadow_spread (translator patches 0010, 0011), 1440 HDR (support_fill)
 #define NVN_STAGE_VS 0
 #define NVN_STAGE_FS 1
+#define NVN_STAGE_TCS 3
+#define NVN_STAGE_TES 4
 #define NVN_STAGE_CS 5
 #define ONESHOT_WAIT_MS 30000u   // prepare_draw: how long a one-shot draw waits for its pipeline before it is skipped
 
@@ -565,7 +568,16 @@ static VkImageView get_view_format(VkExec *ex, const VkTexImage *img, const view
 }
 
 static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, int hv, uint16_t rtype, int storage) {
-    return get_view_format(ex, img, v, hv, rtype, storage, img->format);
+    VkFormat format = img->format;
+    TexVkFormat src, dst;
+    // Mario's post-process reads sRGB bytes through a UNORM view (MTF Recomp, MIT, issue #13).
+    if (!storage && hv && v->set_format && !img->block_views && !img->chan[0] &&
+        tex_vk_format(img->nvn_format, &src) && src.vk == src.ideal && src.vk == img->format &&
+        tex_vk_format(v->format, &dst) && dst.vk == dst.ideal &&
+        ((src.vk == VK_FORMAT_R8G8B8A8_SRGB && dst.vk == VK_FORMAT_R8G8B8A8_UNORM) ||
+         (src.vk == VK_FORMAT_R8G8B8A8_UNORM && dst.vk == VK_FORMAT_R8G8B8A8_SRGB)))
+        format = dst.vk;
+    return get_view_format(ex, img, v, hv, rtype, storage, format);
 }
 
 // An unformatted storage image's SPIR-V scalar type must still agree with the VkImageView's numeric type. NVN images
@@ -654,12 +666,13 @@ static int shader_stage_and_length(const NVNshaderData *sd, int requested_stage,
             n2.largo_instrucciones < NVN2_SPH_TAM || n2.area_codigo_tam < n2.largo_instrucciones ||
             nvn2_sph_version(code, n2.largo_instrucciones) != 4)
             return 0;
-        int sph = nvn2_sph_stage(code, n2.largo_instrucciones);
-        if (requested_stage == NVN2_CONTROL_STAGE_TASK || requested_stage == NVN2_CONTROL_STAGE_MESH) {
+        if (requested_stage == NVN_STAGE_TCS || requested_stage == NVN_STAGE_TES ||
+            requested_stage == NVN2_CONTROL_STAGE_TASK || requested_stage == NVN2_CONTROL_STAGE_MESH) {
             *stage = requested_stage;
             *len = n2.area_codigo_tam;
             return 1;
         }
+        int sph = nvn2_sph_stage(code, n2.largo_instrucciones);
         *stage = (sph == NVN2_SPH_STAGE_VERTEX_A || sph == NVN2_SPH_STAGE_VERTEX) ? NVN_STAGE_VS :
                  sph == NVN2_SPH_STAGE_FRAGMENT ? NVN_STAGE_FS : -1;
         *len = n2.area_codigo_tam;
@@ -704,14 +717,10 @@ static int find_stage(const prog_t *p, int nvn_stage, const uint8_t **ctl, const
             if (nvn2_control_tiene_magia(c)) {
                 // NVN2 graphics controls may be only 0x48 bytes. Never probe their compute ABI fields (+0xA9..+0xBA)
                 // while building a graphics stage map. A compute dispatch supplies CS context and takes that path.
-                if (nvn_stage == NVN_STAGE_CS) {
-                    if (shader_stage_and_length(&p->sd[i], NVN_STAGE_CS, &st, &size) && m->idx[st] < 0)
-                        m->idx[st] = (int8_t)i, m->len[st] = size;
-                } else if (shader_stage_and_length(&p->sd[i], NVN_STAGE_VS, &st, &size) && st == NVN_STAGE_VS) {
-                    if (m->idx[st] < 0) m->idx[st] = (int8_t)i, m->len[st] = size;
-                } else if (shader_stage_and_length(&p->sd[i], NVN_STAGE_FS, &st, &size) && st == NVN_STAGE_FS) {
-                    if (m->idx[st] < 0) m->idx[st] = (int8_t)i, m->len[st] = size;
-                }
+                uint8_t declared;
+                if (nvn2_control_stage_leer(c, &declared) && declared < 6 &&
+                    shader_stage_and_length(&p->sd[i], declared, &st, &size) && m->idx[st] < 0)
+                    m->idx[st] = (int8_t)i, m->len[st] = size;
             } else if (shader_stage_and_length(&p->sd[i], NVN_STAGE_VS, &st, &size) && st < 6 && m->idx[st] < 0) {
                 // NVN1 embeds its stage in the control section, so one read still discovers every stage.
                 m->idx[st] = (int8_t)i, m->len[st] = size;
@@ -845,7 +854,7 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
             return set[0].s;
         }
     }
-    int gs = st == NVN_STAGE_VS ? GFX_STAGE_VS : st == NVN_STAGE_FS ? GFX_STAGE_FS :
+    int gs = st == NVN_STAGE_VS ? GFX_STAGE_VS : st == NVN_STAGE_TCS ? GFX_STAGE_TCS : st == NVN_STAGE_TES ? GFX_STAGE_TES : st == NVN_STAGE_FS ? GFX_STAGE_FS :
              st == NVN2_CONTROL_STAGE_TASK ? GFX_STAGE_TASK : st == NVN2_CONTROL_STAGE_MESH ? GFX_STAGE_MESH : GFX_STAGE_CS;
     const GfxShader *s = await ? gfx_shader_await(gs, ctl, code, len, &a)
                        : pending && (vk_pipeline_async_on() || a.mvprev) ? gfx_shader_get_async(gs, ctl, code, len, &a, pending)
@@ -2135,10 +2144,11 @@ static int pipe_skip_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = cfg_value("TOTK_PIPE_SKIP");
-        mode = !strcmp(e, "strict") || !strcmp(e, "0") ? 0 : !strcmp(e, "fullscreen") || !strcmp(e, "2") ? 2 : 1;
-        static const char *const what[3] = {"only draws into per-frame passes (TOTK_PIPE_SKIP=strict)",
+        mode = !strcmp(e, "off") ? 3 : !strcmp(e, "strict") || !strcmp(e, "0") ? 0 : !strcmp(e, "fullscreen") || !strcmp(e, "2") ? 2 : 1;
+        static const char *const what[4] = {"only draws into per-frame passes (TOTK_PIPE_SKIP=strict)",
                                             "draws into passes with a target the previous frame rendered",
-                                            "those and full-screen draws (TOTK_PIPE_SKIP=fullscreen)"};
+                                            "those and full-screen draws (TOTK_PIPE_SKIP=fullscreen)",
+                                            "none while shaders or pipelines build (TOTK_PIPE_SKIP=off)"};
         rt_log("vk_exec: draws skipped while their pipeline builds: %s", what[mode]);
     }
     return mode;
@@ -2210,8 +2220,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     VkRect2D sc = vk_exec_scissor(ex);
     if (!sc.extent.width || !sc.extent.height) return 0;
     if (!ex->prog) return warn_once(W_PROGRAM, "a draw without a bound program is skipped"), 0;
-    int has_vs, has_fs, vs_wait = 0, fs_wait = 0, memo = shader_memo_on();
-    const GfxShader *vs, *fs;
+    int tess = prim == NVN_DRAW_PRIMITIVE_PATCHES;
+    int has_vs, has_fs, has_tcs = 0, has_tes = 0, vs_wait = 0, fs_wait = 0, tcs_wait = 0, tes_wait = 0, memo = tess ? 0 : shader_memo_on();
+    const GfxShader *vs, *tcs = NULL, *tes = NULL, *fs;
     uint32_t gen = memo ? vk_texture_slots_gen() : 0;   // before shader_for, whose lookups may bump it
     if (memo && SM.valid && memo_match(ex, gen, &SM.k)) {
         vs = SM.vs, fs = SM.fs, has_vs = 1, has_fs = SM.has_fs;
@@ -2229,21 +2240,28 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
             memo_key(ex, gen, &SM.k), SM.vs = vs, SM.fs = fs, SM.has_fs = has_fs, SM.valid = 1;
     }
     if (!has_vs) return warn_once(W_NO_VS, "a draw with a program that has no vertex stage is skipped"), 0;
+    if (tess) {
+        tcs = shader_for(ex, NVN_STAGE_TCS, &has_tcs, &tcs_wait, 0);
+        tes = shader_for(ex, NVN_STAGE_TES, &has_tes, &tes_wait, 0);
+        if (!has_tes) return warn_once(W_SHADER, "a patch draw without tessellation evaluation is skipped (control %d, evaluation %d)", has_tcs, has_tes), 0;
+    }
     // A draw into a target the previous frame did not render (or into none) waits for a pending shader or pipeline:
     // one-shot draws (volumes and LUTs generated once, later only sampled) would leave their target empty for the
     // session. A draw into per-frame targets is skipped until they are ready and comes back next frame.
     int oneshot = -1, skip = pipe_skip_mode();   // -1: not looked up
-    if (vs_wait || fs_wait) {
-        if (!(oneshot = !vk_exec_targets_recent(ex, skip >= 1))) return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
+    if (vs_wait || fs_wait || tcs_wait || tes_wait) {
+        if (!(oneshot = skip == 3 || !vk_exec_targets_recent(ex, skip >= 1))) return perf_count(PERF_CNT_SHADER_SKIP), 0;   // skipped until ready
         perf_count(PERF_CNT_ONESHOT_WAIT);
         if (vs_wait) vs = shader_for(ex, NVN_STAGE_VS, &has_vs, NULL, 1);
         if (fs_wait) fs = shader_for(ex, NVN_STAGE_FS, &has_fs, NULL, 1);
+        if (tcs_wait) tcs = shader_for(ex, NVN_STAGE_TCS, &has_tcs, NULL, 1);
+        if (tes_wait) tes = shader_for(ex, NVN_STAGE_TES, &has_tes, NULL, 1);
     }
-    if (!vs || (has_fs && !fs)) return 0;
+    if (!vs || (tess && !tes) || (has_fs && !fs)) return 0;
     if (vk_dlaa_skip_draw(ex, fs)) return 0;   // the game's FXAA off, or its scaling replaced by DLSS (vk_dlaa.c)
     uint32_t fbl = feedback_prepare(ex, fs);
     VkPipeState s = ex->pipe;
-    s.vs = vs, s.fs = fs;
+    s.vs = vs, s.tcs = tcs, s.tes = tes, s.fs = fs;
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
     s.prim = (uint8_t)prim;
     s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
@@ -2259,7 +2277,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     static uint64_t wait_left_ns;
     uint32_t wait_ms = 0;
     uint64_t t0 = 0;
-    if (oneshot > 0) {
+    if (oneshot > 0 || skip == 3) {
         wait_ms = ONESHOT_WAIT_MS;
     } else if (skip < 2 && count <= 6 && (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h) {
         uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -3295,6 +3313,42 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     uint64_t bytes = (uint64_t)d->count * isize[d->itype];
     VkMemSpan sp;
     if (!vk_mem_resolve(d->ibuf, bytes, &sp)) return warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf);
+    if (d->prim == NVN_DRAW_PRIMITIVE_QUADS) {
+        uint32_t q = (uint32_t)d->count / 4;
+        if (!q) return;
+        // shortcut: GPU-only index buffers need a GPU-side expansion when a game uses indexed quads from them.
+        if (sp.alloc) return warn_once(W_INDEX, "indexed quads in device-local memory: draw skipped");
+        uint32_t *ix = malloc(sizeof *ix * 6 * q);
+        if (!ix) rt_fatal("vk: out of memory");
+        const uint8_t *src = (const uint8_t *)(uintptr_t)d->ibuf;
+        for (uint32_t i = 0; i < q; i++) {
+            uint32_t v[4];
+            for (int j = 0; j < 4; j++) {
+                const uint8_t *p = src + (4 * i + j) * isize[d->itype];
+                if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) v[j] = *p;
+                else if (d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT) {
+                    uint16_t value;
+                    memcpy(&value, p, sizeof value);
+                    v[j] = value;
+                } else memcpy(&v[j], p, 4);
+            }
+            uint32_t k[6] = {v[0], v[1], v[2], v[0], v[2], v[3]};
+            memcpy(ix + 6 * i, k, sizeof k);
+        }
+        vk_mem_count(sp.cls, VK_MUSE_CPU_READ, bytes);
+        vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, sizeof *ix * 6 * q);
+        bind_index(ex, ix, sizeof *ix * 6 * q, VK_INDEX_TYPE_UINT32);
+        free(ix);
+        vkCmdDrawIndexed(ex->cb, 6 * q, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
+                         (uint32_t)d->base_instance);
+        ex->recorded++;
+        if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) {
+            VK_MEM_USE(sp);
+            mvobj_draw(ex, d, sp.buffer, sp.offset);
+            VK_MEM_BOUND(sp);
+        }
+        return;
+    }
     if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {   // no uint8 index type here: widen (host-readable backing only)
         if (sp.alloc) return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
         vk_mem_count(sp.cls, VK_MUSE_CPU_READ, bytes);

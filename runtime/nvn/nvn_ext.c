@@ -58,7 +58,7 @@ NVN_API(nvnDeviceSetAutomaticCheckpointsMask) { (void)c; }
 // ---------- timestamps: counters are written in Tegra 19.2 MHz ticks, the base of GetSystemTick (rt_ticks)
 static uint64_t ticks_to_ns(uint64_t t) { return t / 12 * 625 + t % 12 * 625 / 12; }
 // uint64_t nvnDeviceGetCurrentTimestampInNanoseconds(const NVNdevice *d)
-NVN_API(nvnDeviceGetCurrentTimestampInNanoseconds) { ret_x(c, ticks_to_ns(rt_ticks())); }
+NVN_API(nvnDeviceGetCurrentTimestampInNanoseconds) { ret_x(c, kern_now_ns()); }
 // uint64_t nvnDeviceGetTimestampInNanoseconds(const NVNdevice *d, const NVNcounterData *counter)
 NVN_API(nvnDeviceGetTimestampInNanoseconds) { ret_x(c, ticks_to_ns(((const NVNcounterData *)arg_p(c, 1))->timestamp)); }
 
@@ -340,6 +340,61 @@ NVN_API(nvnMultisampleStateSetRasterSamples) {
 }
 // void nvnMultisampleStateSetAlphaToCoverageDither(NVNmultisampleState *s, NVNboolean enable)
 NVN_API(nvnMultisampleStateSetAlphaToCoverageDither) { ST(ms_st)->a2c_dither = nvn_arg_bool(c, 1) != 0; }
+// Cobertura de NVIDIA (modulación de cobertura, cobertura a color, rejilla de posiciones de muestra): el backend no
+// las tiene. El valor por defecto (apagado) se acepta; otro valor avisa una vez y se ignora (solo cambia el suavizado
+// de bordes). Los Get devuelven el valor por defecto.
+static void ms_sin_soporte(Ctx *c, const char *que) {
+    static int visto;
+    if (arg_x(c, 1) && !__atomic_exchange_n(&visto, 1, __ATOMIC_RELAXED))
+        rt_log("nvn: MultisampleState %s = %llu no está implementado; se ignora", que, (unsigned long long)arg_x(c, 1));
+}
+NVN_API(nvnMultisampleStateSetCoverageModulationMode) { ms_sin_soporte(c, "CoverageModulationMode"); }
+NVN_API(nvnMultisampleStateSetCoverageToColorEnable) { ms_sin_soporte(c, "CoverageToColorEnable"); }
+NVN_API(nvnMultisampleStateSetCoverageToColorOutput) { (void)c; } // solo cuenta si CoverageToColor está activo
+NVN_API(nvnMultisampleStateSetSampleLocationsGridEnable) { ms_sin_soporte(c, "SampleLocationsGridEnable"); }
+NVN_API(nvnMultisampleStateGetCoverageModulationMode) { ret_x(c, 0); }
+NVN_API(nvnMultisampleStateGetCoverageToColorEnable) { ret_x(c, 0); }
+NVN_API(nvnMultisampleStateGetCoverageToColorOutput) { ret_x(c, 0); }
+NVN_API(nvnMultisampleStateGetSampleLocationsGridEnable) { ret_x(c, 0); }
+NVN_API(nvnMultisampleStateGetSampleLocationsEnable) { ret_x(c, ST(ms_st)->sl_en); }
+NVN_API(nvnMultisampleStateGetAlphaToCoverageDither) { ret_x(c, ST(ms_st)->a2c_dither); }
+// Consultas de lo que el juego puso en sus constructores y en el dispositivo (campos de nvn_obj.h).
+#define QB(c) ((const queue_builder_t *)arg_p(c, 0))
+NVN_API(nvnQueueBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)QB(c)->dev); }
+NVN_API(nvnQueueBuilderGetFlags) { ret_x(c, QB(c)->flags); }
+NVN_API(nvnQueueBuilderGetCommandMemorySize) { ret_x(c, QB(c)->cmd_sz); }
+NVN_API(nvnQueueBuilderGetComputeMemorySize) { ret_x(c, QB(c)->comp_sz); }
+NVN_API(nvnQueueBuilderGetControlMemorySize) { ret_x(c, QB(c)->ctl_sz); }
+NVN_API(nvnQueueBuilderGetCommandFlushThreshold) { ret_x(c, QB(c)->flush); }
+NVN_API(nvnQueueBuilderGetMemory) { ret_x(c, (uint64_t)(uintptr_t)QB(c)->mem); }
+NVN_API(nvnQueueBuilderGetMemorySize) { ret_x(c, QB(c)->mem_sz); }
+#undef QB
+// void nvnQueueBuilderSetQueuePriority(NVNqueueBuilder *b, NVNqueuePriority p): el host tiene una sola cola de GPU.
+NVN_API(nvnQueueBuilderSetQueuePriority) { (void)c; }
+#define PB(c) ((const pool_builder_t *)arg_p(c, 0))
+NVN_API(nvnMemoryPoolBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)PB(c)->dev); }
+NVN_API(nvnMemoryPoolBuilderGetMemory) { ret_x(c, (uint64_t)(uintptr_t)PB(c)->mem); }
+NVN_API(nvnMemoryPoolBuilderGetSize) { ret_x(c, PB(c)->size); }
+NVN_API(nvnMemoryPoolBuilderGetFlags) { ret_x(c, PB(c)->flags); }
+#undef PB
+NVN_API(nvnDeviceBuilderGetFlags) { ret_x(c, ((const dev_builder_t *)arg_p(c, 0))->flags); }
+NVN_API(nvnDeviceGetDepthMode) { ret_x(c, ((const dev_t_ *)arg_p(c, 0))->depth_mode); }
+NVN_API(nvnDeviceGetWindowOriginMode) { ret_x(c, ((const dev_t_ *)arg_p(c, 0))->origin); }
+NVN_API(nvnEventBuilderGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const ev_builder_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnEventBuilderGetMemoryOffset) { ret_x(c, (uint64_t)((const ev_builder_t *)arg_p(c, 0))->off); }
+#define BB(c) ((const buf_builder_t *)arg_p(c, 0))
+NVN_API(nvnBufferBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)BB(c)->dev); }
+NVN_API(nvnBufferBuilderGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)BB(c)->pool); }
+NVN_API(nvnBufferBuilderGetMemoryOffset) { ret_x(c, (uint64_t)BB(c)->off); }
+NVN_API(nvnBufferBuilderGetSize) { ret_x(c, BB(c)->size); }
+#undef BB
+// Ayudas de depuración del driver de la consola (checkpoints de la GPU, base de datos de depuración): sin efecto aquí.
+NVN_API(nvnDeviceSetAutomaticCheckpointsEnable) { (void)c; }
+NVN_API(nvnDeviceSetAutomaticCheckpointsByDebugGroup) { (void)c; }
+NVN_API(nvnDeviceSetAutomaticCheckpointsSamplingInterval) { (void)c; }
+NVN_API(nvnDeviceSetCheckpointCallStacksEnable) { (void)c; }
+NVN_API(nvnDeviceSetCheckpointMaxCallStacksDepth) { (void)c; }
+NVN_API(nvnDeviceWalkDebugDatabase) { (void)c; }
 NVN_API(nvnPolygonStateGetCullFace) { ret_x(c, ST(poly_st)->cull); }
 NVN_API(nvnPolygonStateGetFrontFace) { ret_x(c, ST(poly_st)->front); }
 NVN_API(nvnPolygonStateGetPolygonMode) { ret_x(c, ST(poly_st)->mode); }

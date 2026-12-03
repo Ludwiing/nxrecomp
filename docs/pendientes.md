@@ -156,8 +156,19 @@ Ampere (NVN2). Se avanza por capas, de lo más acotado a lo más grande. Pruebas
 7. [~] Programas de NVN2: `runtime/nvn/nvn2_program.h` lee la sección de control (magia 0x98761234, largo del código,
    c1, etapa, grupo de trabajo; instrucciones de 16 bytes). Prueba sintética: `tests/nvn2_program_test.c`. Falta
    confirmar con un juego real los anchos de etapa y grupo de trabajo y la numeración de las etapas.
-8. [ ] Reloj de la GPU de Switch 2 (31,25 MHz en vez de 19,2) en los contadores de tiempo (vk_exec_xfer.c
-   write_counter), cuando exista NVN2.
+8. [~] Reloj de Switch 2. [x] Contador del sistema a 31,25 MHz (32 ns por tick) en CNTPCT/CNTFRQ, svcGetSystemTick y
+   los ticks de hilo (`nx_tick_hz`, runtime/nxrt.c; prueba `tests/tick_hz_test.c`): con 19,2 MHz el control de cuadros
+   de un juego de Switch 2 mide mal y se queda en 20-30 fps (hallado por nxnative en Donkey Kong Bananza).
+   [ ] Los contadores de la GPU (vk_exec_xfer.c write_counter) siguen en 19,2 MHz: nxnative dice que los reportes de
+   NVN no cambian de unidad; sin confirmar aquí.
+9. [x] Inicializadores de módulo: un DT_INIT que recorre su propio DT_INIT_ARRAY leyendo los límites de la GOT
+   (ADRP + LDR, juegos de Switch 2) ya no hace que la tabla corra dos veces (recomp/program.py
+   `_init_dispatches_array`; prueba `tests/program_boot_test.py`). Síntoma en Bananza: SIGSEGV en 0x158 porque el
+   registro de clases quedaba corrupto y `ss::AudioProjectSettingsParam` no aparecía.
+10. [~] NVN2: las 205 funciones de la API 231.x que faltan (trazado de rayos, DLSS, comandos de dispositivo, mapa de
+   teselas sucias...) están en `runtime/nvn2_procs_pendientes.inc`: cada una avisa una vez con su nombre al ser
+   llamada y devuelve 0 (antes un stub mudo). Prueba `tests/nvn2_pendientes_test.c`. Falta implementar las que los
+   juegos llamen de verdad.
 
 ## Switch 2 completo en NX2Linux, en MIT (plan pedido el 2026-11-08)
 
@@ -353,3 +364,159 @@ reservados": se leen las ideas, no se copia código). Su runtime viene, como el 
 - [ ] Probarla en un juego NVN real (hasta ahora solo con cuadros sintéticos).
 - [ ] Bordes que se tapan o destapan: queda una estela corta en el borde que avanza.
 
+
+## Donkey Kong Bananza: corrupción de memoria a los ~25 s (2026-11-15, abierto)
+
+- Se cierra siempre a los ~25-30 s, pero cada vez en un sitio distinto (salto nulo, SIGSEGV en 0x0/0x8/0xa0 o en
+  direcciones basura). Todos los cierres pasan en hilos del grupo de trabajadores (entrada 0x95ab5c4) y en la misma
+  cadena de llamadas (main+0x52e000..0x530000 → main+0x24f000..0x28e000).
+- El "salto a 0x0" no viene de una vtable rota: la del asignador (0xa221428) y su tabla de callbacks (0xa51e3f8, free
+  = 0x8940110) están intactas al fallar. Lo que llega mal son los argumentos (punteros de bloques basura): los datos
+  del juego ya estaban corruptos.
+- Descartado: núcleos virtuales (NX_NUCLEOS_LIBRES=1), vigía de páginas (NX_SIN_VIGIA=1), headroom de VMA
+  (TOTK_VRAM_HEADROOM=0) y un solo núcleo del host (taskset). Un watchpoint de hardware en 0xa221448 nunca saltó.
+- Arreglado de paso (no era la causa): reacquire() en nxkern.c buscaba al dueño del mutex solo por handle; los mutex
+  de Switch 2 guardan el ID del hilo (como ya aceptaba arbitrate_lock).
+- Siguiente paso: compilar con --traza para tener el PC ARM exacto, y buscar escrituras del runtime (lecturas de
+  archivo, reportes/contadores de NVN, copias GPU→memoria) que caigan en el heap del juego en 0x10d4c00000.
+- 2026-11-15 (noche), sigue abierto. Sobrevive ~1 de cada 6 arranques (llega a 28800 envíos en 200 s); el resto se
+  cierra a los 25-40 s. Con NX_GPU=null no se cierra en 120 s (no se sabe si llega a la misma fase de carga).
+- Arreglado y no era la causa: (a) núcleos: el runtime daba 4 y el juego fija 27 hilos con máscaras 0x10/0x20;
+  ahora num_cores() da 6 con NX_PLATAFORMA=switch2 (GetInfo 0 = 0x3F); (b) core_take ya no le roba el núcleo a un
+  hilo fijado (TLR+0x100) que está dentro de una SVC; (c) tests/fuzz.py enlaza con --gc-sections.
+- Descartado: traducción de instrucciones (las ~190 000 palabras distintas de main+0xaf0000..0xbf0000 y
+  main+0x52e000..0x532000 coinciden con Unicorn, FPCR = 0), fibras (SwitchToFiber no se llama), escrituras del
+  backend Vulkan en 0x10d4000000..0x10d6000000 (NX_DIAG_ESCRITURAS no anota ninguna), TOTK_SHADOW=0,
+  TOTK_MEMORY=import, TOTK_WB_MERGE=0, TOTK_FREEZE_IDLE=0.
+- Dato: 17 hilos de trabajo comparten el mismo puntero en TP+0x18 (0x10d4350de0, el contexto del gestor de memoria
+  del juego; el hilo principal tiene otro). free = 0x8940110 elige el montón con los 4 bits bajos de un byte de la
+  cabecera del bloque (tabla en contexto+976). Falta saber si esos montones son por núcleo o por hilo y qué candado
+  usan (f_8908860). NX_CRASH_TLS=1 vuelca el TLS de cada hilo al cerrarse.
+- Hay un ejecutable con --traza ya compilado para probar (c->pc en cada instrucción); no se llegó a usar.
+
+### Reproducción 2026-11-17
+
+- El binario habitual volvió a fallar: `f_8b8c780`, ELF `0x10c17f1e`, lectura nula; `/tmp/bananza-20261117.log`.
+- El ejecutable trazado antiguo detectó PC ARM `0x89401bc` al leer la función de liberación desde una vtable nula; `/tmp/bananza-traza-20261117.log`.
+- Se recompiló el C trazado con el runtime actual: `/tmp/bananza-traza-actual-20261117` (448 unidades). Bajo GDB permaneció en selección de modo; al confirmar Modo normal falló en `f_8b1ae04+1346`, llamado desde `f_8baaea0`. Registros contienen patrones float como `0x3f2b999a` donde se calculan direcciones. Registro: `/tmp/bananza-watch-20261117.log`.
+- Un watchpoint en la dirección del asignador de la ejecución anterior (`0x10d4c14a00`) no se activó: no prueba ausencia de corrupción; la dirección no es estable entre ejecuciones. Próximo rastreo debe elegir el objeto dinámicamente en la misma ejecución, antes del fallo.
+- Descartado ABA del monitor exclusivo (LDXR/STXR emulado con CAS): el C de Bananza tiene solo 3 LDXR (bucles de
+  comparar e intercambiar, inmunes a ABA) y ~2300 atómicos LSE (CAS*, exactos con nx_cas). Lo emulado de mutex
+  (arbitrate_lock/release_mutex/reacquire) no muestra choque de handles e IDs (IDs desde 0x50, handles desde 0x1001).
+- Corrida con GDB (2026-11-17 noche, NX_SIN_VIGIA=1, script en el scratchpad de la sesión): watchpoints de
+  hardware en ctx+976 y heap[0..2] de la tabla del asignador (ctx 0x10d430eee0, tabla 0x10d430ef60) **no saltaron**
+  antes del cierre: la tabla de montones no se corrompe. El cierre fue otro: hilo de trabajo (entrada 0x95ab5c4) en
+  f_8c14e20 recorre registros de 12 bytes (tipo en bits 28..31 = 1, índice en los 24 bits bajos), lee
+  `x24 = tabla[índice]` (tabla x25 = 0x10f99e6140) y llama a f_8914260 (L_8c16a70) con x0 = 0: la entrada estaba
+  vacía. x15 contenía el texto "25_Physi". Patrón: un hilo lee una tabla que otro todavía no llenó → sospecha de
+  sincronización entre hilos o de un resultado (CPU o GPU) que llega tarde, no de corrupción del asignador.
+- Segunda corrida (GDB non-stop, script bananza2.gdb): esta vez no fue la tabla, sino `[RED] salto indirecto a
+  0x2300000016 (desde 0x8b1ac88)`: la vtable de un objeto tenía dos enteros (0x16, 0x23). Confirma corrupción
+  general de objetos del juego en hilos de trabajo, no un sitio fijo. Efecto secundario al salir: el hilo
+  "vk present" llama a un puntero nulo en flip_one_locked (vk_present_flip) mientras el proceso termina.
+- Núcleos virtuales: la válvula ("corre sin núcleo") no se activó en ningún registro. GetCurrentProcessorNumber
+  devuelve vcore/last_vcore; con máscaras de un solo bit el hilo no cambia de núcleo. Sin hallazgo.
+- Revisado contra Mesosphere y correcto: SignalToAddress (tipos 0/1/2, incluido ModifyByWaitingCount) y
+  WaitForAddress (tipos 0/1/2/3).
+- No se aplicó un parche especulativo al juego. La corrección de quads de Mario está publicada en https://github.com/Ludwiing/nxrecomp/pull/1 (abierta, sin merge).
+
+### Prueba con canarios de Bananza (2026-11-17)
+
+Con el directorio `c` y los objetos de esta compilación, ejecutar
+`python tools/diagnostico/bananza_heap.py /ruta/al/juego/c /ruta/nueva/juego`.
+El ejecutable de diagnóstico instrumenta los callbacks 0x893fef0 y 0x8940110.
+Muestrea una reserva de cada 128 y vigila hasta 64 bloques vivos. Revisa sus
+canarios al entrar a esos callbacks. El hilo que detecta el daño puede ser
+distinto del que escribió. Con `NX_BANANZA_BARRERA=1 NX_SIN_VIGIA=1`, una
+página de solo lectura sigue al tamaño utilizable de cada reserva seleccionada
+cuando mprotect tiene éxito. Una escritura de CPU en esa página falla en la
+instrucción que la ejecuta. La prueba modifica la distribución de las reservas.
+
+En la primera ejecución con canarios hubo saltos a 0x100000010 y 0xf desde
+0x8b738b8 sin aviso de canario alterado. En /tmp/bananza-dynamic.log ya había
+un salto desde esa misma instrucción a 0x10001000d. El C trazado lee [x26],
+luego carga el destino en el desplazamiento 32 de esa tabla. Se desconoce en
+qué momento deja de ser válido. Un desbordamiento en otro bloque, una escritura
+dentro de un objeto o un uso después de liberación quedan fuera del muestreo.
+
+La segunda ejecución, con páginas protegidas, registró un salto a cero desde
+0x8190914 antes del SIGSEGV final. Tampoco registró un canario alterado.
+Las dos ejecuciones terminaron. La causa sigue abierta.
+
+### SEGFAULT directo y salida por salto inválido
+
+El runtime usa ahora _exit(3) después de registrar un salto fatal, para evitar
+que los destructores de salida compitan con los hilos de presentación.
+El binario habitual recompilado salió con código 3 al invocar nx_bad_jump bajo GDB.
+En la partida normal posterior hubo un SIGSEGV directo sin aviso [RED] previo
+(/tmp/bananza-salida-lzaljie8.log). En el hilo 163, f_8baaea0+0x71b
+(ARM 0x8bab010) lee 16 bytes desde x15 + (x12 << 4). Con los registros del fallo,
+0x10d4c10790 + 16 * (int32_t)0xbf2439eb da exactamente 0xcc704a640.
+El índice proviene de una carga de 32 bits con extensión de signo. Falta determinar
+por qué esa tabla contiene ese valor o por qué se consulta la tabla equivocada.
+
+### Sesión 2026-11-17 (noche): la corrupción está en la CABECERA de las reservas
+
+Datos nuevos, todos reproduce en `/tmp/opencode/bananza_[f,g,h,i]*.log`:
+
+- Con el GDB dejando pasar SIGSEGV el juego no se cierra, pero un hilo muere y la carga se queda COLGADA
+  (`bananza_f.log`). Por eso las corridas útiles paran en el primer SIGSEGV y vuelcan memoria
+  (`bananza_g.gdb`).
+- Los registros de malla estaban LIMPIOS al entrar en `f_8baa160` / `f_8baaea0`
+  (`bananza_f.log`, llamadas 1..N en hilos 106..110): `recptr=0x10d4c01310`, `cnt48=68`, `cnt32=36`,
+  con índices `0x21, 0x23, 0x13, ...`. La corrupción ocurre DESPUÉS de entrar, no antes.
+- Un cierre en `f_89ccbe0+0x1ab` (`movzwl 0x18(%rdx,%r8)` = `ld16 [x0+24]`, host `0xe906caf`)
+  tenía en la tabla de desplazamientos el valor `0x79646f426e69614d` = **`"MainBody"` en bytes**.
+  Es el mismo patrón que los floats: datos de otro tipo dentro de una tabla de índices.
+- Cierre en `f_8940110` (free) llamado desde `f_8550198`: `x1` apuntaba a `0x10d4c45380` y los 16 bytes
+  anteriores (`0x10d4c45370`) contenían **floats de vértice** (`bf9b0666c1297ccc 3f0000693f119999`),
+  no la cabecera del asignador. `free` leyó ahí el índice de montón 6; la ranura 6 de la tabla en
+  `ctx+976` estaba a 0 → `ld64 [x22+8]` con x22=0 → SIGSEGV. Hecho con `bananza_g.gdb`.
+- `f_8baa160` y `f_8baaea0` en correcto: el cargador de mallas es el que sufre, no el que escribe.
+- `NX_GPU=null` (`bananza_nogpu.log`, 14400 envíos) **no entra nunca en `f_8baa160`**
+  (`bananza_i_nogpu.log`: 0 líneas `[mesh]`). El experimento anterior de "no cierra con GPU=null" no
+  demostraba nada: esa configuración ni siquiera ejercita el código que falla.
+- Con `NX_DIAG_ESCRITURAS=1000000000:1240000000` (`bananza_diagheap.log`), las 400 escrituras que
+  anota el backend van a `0x105bf11xxx` (write-back de texturas), **ninguna al heap `0x10d4...`**.
+- En esa misma corrida el juego no murió por SIGSEGV sino por `svcBreak` desde `__assert_fail`
+  dentro de `realloc` del SDK, llamado desde `f_89400d8` ← `f_890e238` ← `f_8b19d50` (en `f_8b19800`):
+  el propio asignador del juego detectó memoria inválida. Otra prueba de corrupción de heap, no de vtable.
+- Medición del bucle de vértices: `[sp+200]` vale 0 al entrar en `f_8baa160`, así que el bucle que
+  escribe vec4 allí (`L_8b1a0d8`) no se ejecuta en estas corridas; no es un desbordamiento de pila.
+
+### Experimentos fallidos (para no repetirlos)
+
+- Vigilantes de hardware creados desde un `Breakpoint.stop()` de GDB en non-stop: **GDB hace segfault**
+  (`bananza_h*.log`). No repetir.
+- Copia con página de solo lectura delante de la reserva (`tools/diagnostico/bananza_guard.{h,py}`):
+  la página elegida cae fuera de lo mapeado o choca con la vigilancia de escrituras; el SIGSEGV sale en
+  el `memcpy` del propio parche (`guard_run*.log`, `si_addr=0x10d4346ff0`). Descartado tal cual.
+- `f_893fef0` recibe en `x1` un **puntero al tamaño**, no el tamaño (`size = ld64(x1)`), y el resultado
+  está en `c->x[0]`, no en `$rax` (`bananza_h3.log`). Corregido en el script, pero GDB murió antes de
+  que sirviera.
+
+### Siguiente paso que sí parece prometedor
+
+Poner un punto de ruptura en el host correspondiente a `L_8b199f4` de `f_8b19800`
+(`st32 [records + índice*16] = {x17,x23,x25,x24}`) y comprobar si `x17/x23/x25` son bits de float en
+alguna iteración: `x17/x23` se eligen con `csel` según `fcmp32(vr0.s[0],0)` y `x25 = ld32 [x27+8]`,
+con `x27 = sp+112`, que es justo donde el bucle anterior guarda `stq [sp+112] = vr0` (vértices float).
+Si ahí se cuelan bits de float en los registros de 16 bytes, está cerrada la cadena completa.
+
+### Resultados de la última tanda (23:00-23:20)
+
+- `tools/diagnostico/bananza_heap.{h,py}` ampliado con **canario shadow de la cabecera** (16 bytes antes
+  de `ptr` copiados al reservar, comparados en cada reserva/liberación). Muestreo 1/8 en `juego_canario3`.
+  **No disparó ni una vez** antes del cierre (`canario2_run.log`, `canario3_run.log`). Como tampoco lo
+  hizo el canario del final, o el bloque dañado no está entre los muestreados o el puntero que se libera
+  **no es el que devolvió el asignador**.
+- Punto de ruptura en `f_8b19800+0x1146` (`L_8b199f4`: `st32 [records+0/4/8/12] = x17/x23/x25/x24`),
+  `bananza_j2.log`: 5000 escrituras, **todas índices pequeños** (`0x2..0x1d`), ni un bit de float.
+  Queda descartado que el escritor de los registros de 16 bytes meta floats.
+- Los cierres siguen cambiando de sitio: esta vez `f_89fced0` (`st32 [x19+24]=0`) con x19≈0x58
+  (`canario2_run.log`), antes `f_8940110` (free con ranura de montón nula) y antes `f_8baaea0`.
+- Conclusión provisional: **no es una vtable ni un desbordamiento del bucle de mallas**; es un puntero
+  inválido o ya liberado en manos de lose hilos de trabajo, consistente con una carrera/indexar una tabla
+  que otro hilo aún no llenó. Sin `--traza` no se puede saber la instrucción ARM anterior al writer.
+- Para avanzar: recompilar con `--traza` y añadir un **anillo de los últimos N PC ARM por hilo** volcado
+  al cerrar (o usar `ptrace` con DR0/DR7 en vez de GDB, que se cae al crear vigilantes desde `stop()`).

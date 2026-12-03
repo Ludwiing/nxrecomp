@@ -26,14 +26,25 @@ static void hle_unknown_init(Ctx *c) {
     nx_host_leave();
 }
 
+// Función de NVN conocida pero sin escribir: avisa una vez con [RED] y devuelve 0 (1 si es un Initialize), para que
+// una sola partida muestre todas las que el juego usa en vez de cerrarse en la primera. Lo que hace esa función
+// (un dibujo, un estado) falta en la imagen; NX_NVN_ESTRICTO=1 vuelve al cierre inmediato.
+static void nvn_sin_implementar(Ctx *c, const char *nombre, int *visto) {
+    int r = strstr(nombre, "Initialize") != 0;
+    if (!__atomic_exchange_n(visto, 1, __ATOMIC_RELAXED)) {
+        fflush(stdout);
+        fprintf(stderr, "[RED] NVN: %s todavía no está implementada en el host (devuelve %d)\n", nombre, r);
+        if (getenv("NX_NVN_ESTRICTO")) exit(1);
+    }
+    ret_x(c, (uint64_t)r);
+}
+
 // El nvnp_nvnDeviceGetProcAddress de abajo reemplaza al de relleno que se genera para la misma fila.
 #define nvnp_nvnDeviceGetProcAddress nvnp_relleno_nvnDeviceGetProcAddress
 #define NVN_PROC(n)                                                                                             \
     __attribute__((weak)) void nvnp_##n(Ctx *c) {                                                               \
-        (void)c;                                                                                                \
-        fflush(stdout);                                                                                         \
-        fprintf(stderr, "[RED] NVN: " #n " todavía no está implementada en el host\n");                         \
-        exit(1);                                                                                                \
+        static int visto;                                                                                       \
+        nvn_sin_implementar(c, #n, &visto);                                                                     \
     }
 #include "nvn_procs.inc"
 #undef NVN_PROC
@@ -64,10 +75,13 @@ NxFn nx_hle_lookup(uint64_t a) {
 typedef struct { const char *name; uint64_t addr; } Proc;
 
 #define NVN_PROC(n) +1
+#define NVN2_PEND(n) +1
 enum { PROC_COUNT = 0
 #include "nvn_procs.inc"
+#include "nvn2_procs_pendientes.inc"
 };
 #undef NVN_PROC
+#undef NVN2_PEND
 
 static Proc procs[PROC_COUNT];
 static int nprocs;
@@ -87,11 +101,32 @@ static int by_name(const void *a, const void *b) { return strcmp(((const Proc *)
 #include "nvn_procs.inc"
 #undef NVN_PROC
 
+// NVN2 sin implementar: mismo resultado que un nombre desconocido, pero el registro dice cuál llamó el juego.
+static void nvn2_pendiente(Ctx *c, const char *nombre, int *visto) {
+    nx_enter(c);
+    nx_host_enter();
+    int r = strstr(nombre, "Initialize") != 0;
+    if (!__atomic_exchange_n(visto, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[nvn] %s: función de NVN2 sin implementar (devuelve %d)\n", nombre, r);
+    ret_x(c, (uint64_t)r);
+    nx_host_leave();
+}
+#define NVN2_PEND(n)                                                                                            \
+    static void hle_##n(Ctx *c) {                                                                               \
+        static int visto;                                                                                       \
+        nvn2_pendiente(c, #n, &visto);                                                                          \
+    }
+#include "nvn2_procs_pendientes.inc"
+#undef NVN2_PEND
+
 static void procs_register(void) {
     if (nprocs) return;
 #define NVN_PROC(n) procs[nprocs++] = (Proc){#n, nx_hle_register(hle_##n)};
 #include "nvn_procs.inc"
 #undef NVN_PROC
+#define NVN2_PEND(n) procs[nprocs++] = (Proc){#n, nx_hle_register(hle_##n)};
+#include "nvn2_procs_pendientes.inc"
+#undef NVN2_PEND
     qsort(procs, (size_t)nprocs, sizeof *procs, by_name);
     // Hookshot and NXnative return callable stubs for versioned NVN names the
     // host does not implement. Returning NULL makes Switch 2 games branch to

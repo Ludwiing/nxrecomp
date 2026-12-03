@@ -88,6 +88,7 @@ P(nvnCommandBufferAddControlMemory) P(nvnCommandBufferGetCommandMemorySize) P(nv
 P(nvnCommandBufferGetCommandMemoryFree) P(nvnCommandBufferGetControlMemorySize) P(nvnCommandBufferGetControlMemoryUsed)
 P(nvnCommandBufferBeginRecording) P(nvnCommandBufferEndRecording) P(nvnCommandBufferCopyBufferToBuffer)
 P(nvnCommandBufferCallCommands) P(nvnCommandBufferSetViewportSwizzles)
+P(nvnCommandBufferFenceSync)
 #undef P
 
 static Cpu cpu;
@@ -374,6 +375,18 @@ static void test_viewport_swizzle_recording(void) {
     CALL(Finalize, U(cmdbuf));
 }
 
+static void test_recorded_fence_uses_submission(void) {
+    setup(1 << 16, 4096);
+    sync_t s = {.magic = SYNC_MAGIC};
+    CALL(BeginRecording, U(cmdbuf));
+    CALL(FenceSync, U(cmdbuf), U(&s), 0, 0);
+    uint64_t h = CALL(EndRecording, U(cmdbuf));
+    CHECK(!s.fenced, "sync fenced before submit");
+    nvn_recorded_fences(&h, 1, 42);
+    CHECK(s.fenced && s.fence == 42, "sync has fence %llu, expected 42", (unsigned long long)s.fence);
+    CALL(Finalize, U(cmdbuf));
+}
+
 int main(void) {
     test_command_exhaustion();
     test_control_exhaustion();
@@ -384,6 +397,7 @@ int main(void) {
     test_call_commands_exhaustion();
     test_null_handle_still_fatal();
     test_viewport_swizzle_recording();
+    test_recorded_fence_uses_submission();
     if (fails) {
         printf("MAL: %d comprobaciones de memoria de command buffers NVN\n", fails);
         return 1;

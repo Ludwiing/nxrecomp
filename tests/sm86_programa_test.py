@@ -24,6 +24,8 @@ RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(RAIZ, "tools"))
 VERBOSO = "-v" in sys.argv
 
+if not os.path.exists(os.path.join(RAIZ, "build", "sm86_spec.json")):
+    sys.exit(77)   # el spec lo genera tools/sm86_campos.py con nvdisasm; sin él se salta, como sm86_dec_test.py
 SPEC = json.load(open(os.path.join(RAIZ, "build", "sm86_spec.json")))
 
 

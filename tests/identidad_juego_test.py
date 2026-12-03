@@ -40,11 +40,13 @@ def npdm(programa):
 
 
 NSO = b"NSO0" + bytes(0x40)
+JPEG = b"\xff\xd8\xff\xe0" + b"icono de prueba"
 
 
 def nup(ruta, titulos):
-    """Escribe un .nup sin comprimir. `titulos`: [(title id, versión, {"main": bytes, ...})]; cada uno con exefs/ y un
-    romfs/ vacío, con el formato que documenta tools/nup.py."""
+    """Escribe un .nup sin comprimir. `titulos`: [(title id, versión, {"main": bytes, ...}[, metadatos])]; cada uno con
+    exefs/ y un romfs/ vacío, con el formato que documenta tools/nup.py. `metadatos` es {etiqueta: bytes} o los bytes
+    crudos del bloque."""
     carpetas, archivos, hijos, nombres, datos = [], [], [], bytearray(), []
 
     def nombre(s):
@@ -52,8 +54,11 @@ def nup(ruta, titulos):
         nombres.extend(s.encode())
         return o, len(s.encode())
 
-    filas = []
-    for tid, ver, exefs in titulos:
+    filas, metas = [], []
+    for tid, ver, exefs, *resto in titulos:
+        m = resto[0] if resto else b""
+        metas.append(m if isinstance(m, bytes) else
+                     b"".join(struct.pack("<II", k, len(v)) + v for k, v in m.items()))
         raiz = len(carpetas)
         carpetas.append(None)
         c_exefs = len(carpetas)
@@ -96,6 +101,10 @@ def nup(ruta, titulos):
     struct.pack_into(f"<{len(hijos)}I", out, p_hijos, *hijos)
     out[p_nom:p_datos] = nombres
     out += b"".join(datos)
+    for i, m in enumerate(metas):
+        if m:
+            struct.pack_into("<QQ", out, 0xB0 + 0x40 * i + 0x20, len(out), len(m))
+            out += m
     struct.pack_into("<Q", out, 0x40, len(out))
     with open(ruta, "wb") as f:
         f.write(out)
@@ -134,8 +143,10 @@ def main():
     patch.object(motor, "motor_especial", return_value=None).start()
 
     # 1. Un .nup válido (juego base + actualización) con el nombre "de tienda" lleva su Title ID y un nombre limpio.
+    #    Como en un dump real, el ícono viene en los metadatos del título base y no en los de la actualización.
     valido = nup(os.path.join(tmp, f"Juego Bonito [{BASE:016x}] [v131072].nup"),
-                 [(BASE, 65536, completo), (BASE | 0x800, 131072, {"main": NSO, "main.npdm": npdm(BASE)})])
+                 [(BASE, 65536, completo, {3: JPEG, 5: b"Juego Bonito"}),
+                  (BASE | 0x800, 131072, {"main": NSO, "main.npdm": npdm(BASE)}, {4: b"1.0.1"})])
     origen = motor.clasificar([valido], None)
     if origen["title"] != f"{BASE:016x}":
         mal(f"nup válido: title {origen['title']}")
@@ -230,6 +241,9 @@ def main():
         mal(f"tras extraer: {(j.id, j.nombre, j.version)}")
     if not os.path.isfile(os.path.join(j.carpeta, "ExeFS", "main.npdm")):
         mal("tras extraer: falta ExeFS/main.npdm")
+    icono = os.path.join(j.carpeta, "icon.jpg")
+    if not os.path.isfile(icono) or open(icono, "rb").read() != JPEG:
+        mal("tras extraer: el ícono del título base no quedó en icon.jpg")
     j.datos["nombre"] = "Nombre del NACP"
     j.datos["identidad"]["nombre_fuente"] = "nacp"
     j.guardar()
@@ -239,8 +253,11 @@ def main():
         mal(f"volver a importar cambió el nombre verificado: {menu}")
     motor.crear_acceso(motor.Juego(j.carpeta))
     with open(os.path.join(apps, f"nx2linux-{BASE:016x}.desktop")) as f:
-        if "Name=Nombre del NACP\n" not in f.read():
-            mal("el acceso .desktop no lleva el nombre del juego")
+        acceso = f.read()
+    if "Name=Nombre del NACP\n" not in acceso:
+        mal("el acceso .desktop no lleva el nombre del juego")
+    if f"Icon={os.path.join(j.carpeta, 'icon.')}" not in acceso:
+        mal("el acceso .desktop no lleva el ícono del juego")
 
     # 9. Una ficha vieja con nombre "base" se muestra con el nombre del dump, sin reescribir su juego.json.
     viejo = motor.Juego(os.path.join(juegos, f"{OTRO:016x}"))
@@ -258,12 +275,32 @@ def main():
     if nuevo["update"] != solo_update:
         mal(f"update .nup sobre el juego instalado: {nuevo}")
 
+    # 11. Metadatos rotos, o un ícono que solo trae un DLC, no dan ícono y no rompen la extracción.
+    casos = [("fuera del archivo", [(BASE, 0, completo, {3: JPEG})]),
+             ("registro cortado", [(BASE, 0, completo, struct.pack("<II", 3, 0x1000) + JPEG)]),
+             ("no es JPEG", [(BASE, 0, completo, {3: b"PNG no"})]),
+             ("solo en un DLC", [(BASE, 65536, completo), (BASE + 0x1001, 0, {}, {3: JPEG})])]
+    for k, (etiqueta, titulos) in enumerate(casos):
+        ruta = nup(os.path.join(tmp, f"roto{k}.nup"), titulos)
+        if etiqueta == "fuera del archivo":
+            with open(ruta, "r+b") as f:
+                f.seek(0xB0 + 0x20)
+                f.write(struct.pack("<Q", 1 << 40))
+        salida = os.path.join(tmp, f"roto{k}")
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "nup_extraer.py"), ruta, salida],
+                           capture_output=True, text=True)
+        if r.returncode or not os.path.isfile(os.path.join(salida, "exefs", "main")):
+            mal(f"metadatos ({etiqueta}): la extracción falló: {r.stderr.strip()[-300:]}")
+        if os.path.exists(os.path.join(salida, "icon.jpg")):
+            mal(f"metadatos ({etiqueta}): se escribió un ícono")
+
     patch.stopall()
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
     if fallos:
         sys.exit(1)
-    print("OK: identidad de juegos (Title ID por estructura, .nup incompleto/ambiguo, nombre engañoso, nombre conservado)")
+    print("OK: identidad de juegos (Title ID por estructura, .nup incompleto/ambiguo, nombre engañoso, nombre conservado,"
+          " ícono del .nup)")
 
 
 if __name__ == "__main__":

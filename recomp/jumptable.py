@@ -360,7 +360,7 @@ def resolve(mod, br_pc, reg, entry):
         return [t] if mod.in_text(t) else []
     count = bound[2] if bound else MAX_ENTRIES
     out = []
-    for k in range(min(count, MAX_ENTRIES)):
+    for k in range(count):
         try:
             t = evaluate(mod, expr, k)
         except ValueError:

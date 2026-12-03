@@ -15,7 +15,22 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TICK_HZ 19200000ull            // el contador de la Switch va a 19,2 MHz
+// El contador de la Switch va a 19,2 MHz; el SDK de Switch 2 lo convierte a 31,25 MHz (32 ns por tick:
+// nn::os::GetSystemTickFrequency responde 0x1dcd650). Con la frecuencia de Switch 1 un juego de Switch 2 mide
+// cada cuadro 1,63 veces más corto y su control de cuadros se queda en 20 o 30 fps (hallado por nxnative).
+uint64_t nx_tick_hz(void) {
+    static uint64_t hz;
+    if (!hz) {
+        const char *p = getenv("NX_PLATAFORMA"); // lo pone NX2Linux según el NPDM/ExeFS
+        hz = p && !strcmp(p, "switch2") ? 31250000ull : 19200000ull;
+    }
+    return hz;
+}
+
+uint64_t nx_ticks_de_ns(uint64_t ns) {
+    uint64_t hz = nx_tick_hz();
+    return ns / 1000000000ull * hz + ns % 1000000000ull * hz / 1000000000ull;
+}
 
 void nx_map_fixed(uint64_t addr, uint64_t size, const char *what) {
     void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE,
@@ -33,16 +48,25 @@ uint64_t nx_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+void nx_clock_gettime(Ctx *c) {
+    struct timespec ts;
+    int r = clock_gettime((clockid_t)(int)c->x[0], &ts);
+    if (r == 0) {
+        st64(c->x[1], (uint64_t)ts.tv_sec);
+        st64(c->x[1] + 8, (uint64_t)ts.tv_nsec);
+    }
+    c->x[0] = (uint64_t)(uint32_t)r;
+}
+
 uint64_t nx_ticks(void) {
-    uint64_t ns = nx_now_ns();
-    return ns / 1000000000ull * TICK_HZ + ns % 1000000000ull * TICK_HZ / 1000000000ull;
+    return nx_ticks_de_ns(nx_now_ns());
 }
 
 uint64_t nx_mrs(Ctx *c, int reg) {
     switch (reg) {
     case NX_TPIDR_EL0: return c->tpidr;
     case NX_TPIDRRO_EL0: return c->tpidrro;
-    case NX_CNTFRQ_EL0: return TICK_HZ;
+    case NX_CNTFRQ_EL0: return nx_tick_hz();
     case NX_CNTPCT_EL0:
     case NX_CNTVCT_EL0: return nx_ticks();
     case NX_DCZID_EL0: return 4; // DC ZVA borra bloques de 64 bytes
@@ -146,12 +170,50 @@ static void trace_guest_stack(const Ctx *c) {
     }
 }
 
+// Devuelve 1 si `a` cae dentro de algún módulo recompilado.
+static int nx_en_codigo(uint64_t a) {
+    for (int k = 0; k < nx_nmodules; k++)
+        if (a >= nx_modules[k].base && a < nx_modules[k].base + nx_modules[k].size)
+            return 1;
+    return 0;
+}
+
 void nx_bad_jump(Ctx *c, uint64_t from, uint64_t to) {
     fflush(stdout);
     // nx_buscar() has no guest PC when the build was not made with --traza.
     // For a null BLR target, LR is the instruction after that call, so retain
     // the call site instead of reporting the unhelpful address 0x0.
     if (!from && c && c->x[30] >= 4) from = c->x[30] - 4;
+
+    // Destino fuera de cualquier módulo = puntero corrupto o vtable sin llenar,
+    // no código faltante. Loguear y continuar en vez de matar el proceso.
+    if (to && !nx_en_codigo(to)) {
+        static uint64_t vistas[64];
+        static int nvistas;
+        int ya = 0;
+        for (int k = 0; k < nvistas; k++) if (vistas[k] == to) { ya = 1; break; }
+        if (!ya) {
+            if (nvistas < 64) vistas[nvistas++] = to;
+            fprintf(stderr, "[nxrt] dispatch a 0x%llx (desde 0x%llx): fuera de código, ignorado (vtable corrupta)\n",
+                    (unsigned long long)to, (unsigned long long)from);
+            if (c) {
+                fprintf(stderr, "[nxrt]   regs: x0=%llx x8=%llx x24=%llx x25=%llx x26=%llx sp=%llx\n",
+                        (unsigned long long)c->x[0], (unsigned long long)c->x[8],
+                        (unsigned long long)c->x[24], (unsigned long long)c->x[25],
+                        (unsigned long long)c->x[26], (unsigned long long)c->sp);
+                uint64_t obj = c->x[26];
+                if (obj > 0x1000 && obj < 0x8000000000ull) {
+                    uint64_t vt = 0;
+                    if (leer_seguro(obj, &vt, 8))
+                        fprintf(stderr, "[nxrt]   [x26]=%llx (vtable ptr), [vtable+32]=%llx\n",
+                                (unsigned long long)vt, (unsigned long long)to);
+                }
+            }
+            fflush(stderr);
+        }
+        return;
+    }
+
     fprintf(stderr, "[RED] salto indirecto a 0x%llx (desde 0x%llx): no es una función recompilada\n",
             (unsigned long long)to, (unsigned long long)from);
     // A null callback is a runtime/game-state failure, not an undiscovered code
@@ -180,7 +242,30 @@ void nx_bad_jump(Ctx *c, uint64_t from, uint64_t to) {
     } else if (!to) {
         fprintf(stderr, "[nxrt] destino nulo: no se agrega a pistas porque no es una dirección de código\n");
     }
-    exit(3);
+    // NX_SOBREVIVIR_SIGSEGV: dispatch a null o a código faltante no mata el proceso.
+    // La llamada simplemente no sucede y el caller sigue con x0 = 0 (retorno falso).
+    {
+        static int sobrevivir_bj = -1;
+        if (sobrevivir_bj < 0) sobrevivir_bj = getenv("NX_SOBREVIVIR_SIGSEGV") != NULL;
+        if (sobrevivir_bj) {
+            static int n_bj;
+            if (++n_bj <= 50)
+                fprintf(stderr, "[nxrt] bad_jump #%d a 0x%llx lr=0x%llx: x0=0x%llx x8=0x%llx x19=0x%llx x20=0x%llx\n",
+                        n_bj, (unsigned long long)to,
+                        c ? (unsigned long long)c->x[30] : 0ull,
+                        c ? (unsigned long long)c->x[0] : 0ull,
+                        c ? (unsigned long long)c->x[8] : 0ull,
+                        c ? (unsigned long long)c->x[19] : 0ull,
+                        c ? (unsigned long long)c->x[20] : 0ull);
+            fflush(stderr);
+            if (c) c->x[0] = 0;
+            return;
+        }
+    }
+    // Los hilos de presentación siguen activos. Un cierre fatal debe terminar
+    // el proceso antes de que los destructores desmonten sus recursos.
+    fflush(stderr);
+    _exit(3);
 }
 
 void nx_import_call(Ctx *c, int index) {
@@ -332,10 +417,98 @@ void nx_vigia_tocar(uint64_t addr, uint64_t size) {
     }
 }
 
+__attribute__((weak)) void nx_volcar_tls(void) {}
+__attribute__((weak)) void nx_volcar_anillos(void) {}
+
+// Trampolín al que se redirige un hilo worker tras SIGSEGV recuperable: corre en contexto
+// normal (no de señal), así que puede tomar cerraduras y llamar pthread_exit sin problemas.
+static __attribute__((noreturn)) void nx_crash_trampoline(void) {
+    nx_exit_thread();
+}
+
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     // Un acceso a una página vigilada: se anota (o se copia lo que estaba en la GPU), se abre y la
     // instrucción se repite.
     if (sig == SIGSEGV && si->si_code == SEGV_ACCERR && abrir((uint64_t)(uintptr_t)si->si_addr >> VPAG)) return;
+
+    // NX_SOBREVIVIR_SIGSEGV: si un worker toca una dirección con puntero corrupto:
+    //   1. mmap/mprotect la página (incluida la 0 si mmap_min_addr lo permite).
+    //   2. Si falla: saltar la instrucción x86, máximo 3 veces por RIP (evita loops).
+#if defined(__x86_64__)
+    if (sig == SIGSEGV) {
+        static int sobrevivir = -1;
+        if (sobrevivir < 0) sobrevivir = getenv("NX_SOBREVIVIR_SIGSEGV") != NULL;
+        if (sobrevivir) {
+            uintptr_t addr = (uintptr_t)si->si_addr;
+            uintptr_t pagina = addr & ~(uintptr_t)0xFFF;
+            // Contador por página: si ya recuperamos la misma N veces, es un loop (la página
+            // ya está bien pero algo sigue faulteando) → caer al skip/thread-kill.
+            #define PAGE_SLOTS 64
+            static struct { uintptr_t pg; int n; } pg_tab[PAGE_SLOTS];
+            int pslot = (unsigned)(pagina * 2654435761u) % PAGE_SLOTS;
+            if (pg_tab[pslot].pg != pagina) { pg_tab[pslot].pg = pagina; pg_tab[pslot].n = 0; }
+            {
+                int ok = 0;
+                int prot = PROT_READ | PROT_WRITE | (pagina < 0x10000 ? PROT_EXEC : 0);
+                if (pg_tab[pslot].n < 5 || pagina < 0x10000) {
+                    if (si->si_code == SEGV_MAPERR) {
+                        ok = mmap((void *)pagina, 4096, prot,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != MAP_FAILED;
+                        if (!ok)
+                            ok = mprotect((void *)pagina, 4096, prot) == 0;
+                    } else
+                        ok = mprotect((void *)pagina, 4096, prot) == 0;
+                }
+                if (ok) {
+                    pg_tab[pslot].n++;
+                    static int n_parcheados;
+                    if (++n_parcheados <= 20)
+                        fprintf(stderr, "[nxrt] SIGSEGV recuperado #%d: code=%d %s en 0x%llx (acceso a 0x%llx)\n",
+                                n_parcheados, si->si_code,
+                                si->si_code == SEGV_MAPERR ? "mmap" : "mprotect",
+                                (unsigned long long)pagina, (unsigned long long)addr);
+                    return;
+                }
+            }
+            // mmap falló (mmap_min_addr alto o colisión): saltar instrucción x86 con límite por RIP.
+            {
+                ucontext_t *ctx = (ucontext_t *)uc;
+                uintptr_t rip = (uintptr_t)ctx->uc_mcontext.gregs[REG_RIP];
+                // Tabla hash pequeña de RIP → conteo de skips (evita loops infinitos).
+                #define SKIP_SLOTS 64
+                static struct { uintptr_t rip; int n; } skip_tab[SKIP_SLOTS];
+                int slot = (unsigned)(rip * 2654435761u) % SKIP_SLOTS;
+                if (skip_tab[slot].rip != rip) { skip_tab[slot].rip = rip; skip_tab[slot].n = 0; }
+                if (++skip_tab[slot].n > 3) goto skip_fallthrough; // demasiados skips en este RIP
+                const uint8_t *ip = (const uint8_t *)rip;
+                int i = 0;
+                while (ip[i] == 0x66 || ip[i] == 0x67 || ip[i] == 0xF2 || ip[i] == 0xF3
+                       || (ip[i] >= 0x40 && ip[i] <= 0x4F)) i++;
+                int op = ip[i++];
+                if (op == 0x0F) op = 0x100 | ip[i++];
+                int tiene_modrm = (op >= 0x00 && op <= 0x3F) || (op >= 0x80 && op <= 0x8F)
+                    || op == 0x63 || op == 0x69 || op == 0x6B || op == 0xC7 || op == 0xFF
+                    || (op >= 0x100 && (op & 0xC0) != 0x180);
+                if (!tiene_modrm) goto skip_fallthrough;
+                uint8_t modrm = ip[i++];
+                uint8_t mod = modrm >> 6, rm = modrm & 7;
+                if (mod != 3 && rm == 4) i++;
+                if (mod == 0 && rm == 5) i += 4;
+                else if (mod == 1) i += 1;
+                else if (mod == 2) i += 4;
+                if (op == 0x69) i += 4;
+                else if (op == 0x6B || op == 0xC7) i += (op == 0xC7 ? 4 : 1);
+                static int n_saltados;
+                if (++n_saltados <= 50)
+                    fprintf(stderr, "[nxrt] SIGSEGV recuperado (skip) #%d: salté %d bytes en RIP 0x%llx (acceso a 0x%llx)\n",
+                            n_saltados, i, (unsigned long long)rip, (unsigned long long)addr);
+                ctx->uc_mcontext.gregs[REG_RIP] += i;
+                return;
+            skip_fallthrough:;
+            }
+        }
+    }
+#endif
     fflush(stdout);
     fprintf(stderr, "\n[nxrt] %s en la dirección 0x%llx\n", sig == SIGSEGV ? "violación de segmento" : "error de bus",
             (unsigned long long)(uintptr_t)si->si_addr);
@@ -350,6 +523,20 @@ static void on_crash(int sig, siginfo_t *si, void *uc) {
     (void)uc;
 #endif
     Ctx *c = crash_ctx;
+    if (c && c->ring_head) {
+        uint32_t h = c->ring_head & (NX_TRACE_RING - 1);
+        fprintf(stderr, "[nxrt] últimas %d instrucciones ARM (PC LR x0 x1 x2 x3 SP):\n", NX_TRACE_RING);
+        for (uint32_t k = 0; k < NX_TRACE_RING; k++) {
+            uint32_t i = (h + 1 + k) & (NX_TRACE_RING - 1);
+            typeof(c->ring[0]) *e = &c->ring[i];
+            if (!e->pc) continue;
+            fprintf(stderr, "  [%02u] pc=%#llx lr=%#llx x0=%#llx x1=%#llx x2=%#llx x3=%#llx sp=%#llx\n", k,
+                    (unsigned long long)e->pc, (unsigned long long)e->lr, (unsigned long long)e->x0,
+                    (unsigned long long)e->x1, (unsigned long long)e->x2, (unsigned long long)e->x3,
+                    (unsigned long long)e->sp);
+        }
+    }
+    nx_volcar_anillos();
     if (c) {
         KThread *thread = nx_current_thread();
         // TPIDR_EL0, el TLS (TPIDRRO_EL0 puede ser el buffer de SendSyncRequestWithUserBuffer) y lo
@@ -396,12 +583,31 @@ static void on_crash(int sig, siginfo_t *si, void *uc) {
                     (unsigned long long)nx_thread_hook_got[0], (unsigned long long)nx_thread_hook_got[1]);
         fprintf(stderr, "[nxrt] última instrucción ARM: 0x%llx (0 si no se compiló con --traza)\n", (unsigned long long)c->pc);
         trace_guest_stack(c);
+        if (getenv("NX_CRASH_TLS")) nx_volcar_tls();
         for (int k = 0; k < 31; k += 4) {
             for (int j = k; j < k + 4 && j < 31; j++) fprintf(stderr, "  x%-2d %016llx", j, (unsigned long long)c->x[j]);
             fprintf(stderr, "\n");
         }
         fprintf(stderr, "  sp  %016llx\n", (unsigned long long)c->sp);
     }
+    // Si NX_SOBREVIVIR_SIGSEGV=1 y el hilo es un worker (no el principal), redirigir
+    // la ejecución al trampolín que termina solo este hilo sin matar el proceso.
+#if defined(__x86_64__)
+    {
+        static int sobrevivir = -1;
+        if (sobrevivir < 0) sobrevivir = getenv("NX_SOBREVIVIR_SIGSEGV") != NULL;
+        KThread *thr = nx_current_thread();
+        if (sobrevivir && sig == SIGSEGV && thr && thr->entry) {
+            static int n_recuperados;
+            n_recuperados++;
+            fprintf(stderr, "[nxrt] SIGSEGV recuperable #%d: worker entry=%#llx, terminando solo este hilo\n",
+                    n_recuperados, (unsigned long long)thr->entry);
+            fflush(stderr);
+            ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)nx_crash_trampoline;
+            return;
+        }
+    }
+#endif
     _exit(128 + sig);
 }
 
@@ -414,6 +620,13 @@ void nx_install_crash_handler(void) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; // la copia de un render target puede tocar otra página vigilada
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+    // Pre-mapear las primeras páginas (0x0..0xF000) para que null+offset no mate workers.
+    if (getenv("NX_SOBREVIVIR_SIGSEGV")) {
+        int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+        for (uintptr_t p = 0; p < 0x10000; p += 4096)
+            mmap((void *)p, 4096, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        fprintf(stderr, "[nxrt] pre-mapeadas páginas 0x0..0xF000 para NX_SOBREVIVIR_SIGSEGV\n");
+    }
 }
 
 // Con nxrecomp --traza y NX_TRAZA_FUNC=1: cada función traducida avisa al entrar.

@@ -21,6 +21,9 @@ static inline void ret_s(Cpu *c, float f) { uint32_t b; memcpy(&b, &f, 4); wrv32
 enum { RT_TRACE_SVC = 1, RT_TRACE_HOSTCALL = 2, RT_TRACE_IPC = 4, RT_TRACE_FS = 8, RT_TRACE_GFX = 16, RT_TRACE_PERF = 32 };
 extern unsigned rt_trace;
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Diagnóstico: NX_DIAG_ESCRITURAS=<desde>:<hasta> (hex) anota cada escritura del runtime en memoria del juego que
+// toque ese rango (quién, dirección, tamaño). Sin la variable no cuesta más que una comparación.
+void rt_diag_write(const char *who, uint64_t addr, uint64_t size);
 __attribute__((noreturn)) void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Llama a la función del juego fn con n argumentos enteros (n <= 8) y devuelve su x0. Los registros del llamador se

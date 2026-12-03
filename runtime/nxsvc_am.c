@@ -251,6 +251,8 @@ static uint32_t nx2_gpu_session(ServiceObject *self, NxRequest *r) {
         pthread_mutex_unlock(&s->lock);
         return existed ? OK : 0xE401u;
     }
+    case 101: // MapGpuAddressSpace (Switch 2): host translation makes this a no-op.
+        return OK;
     case 201: case 203: // User partition / legacy (kind, start, size) query.
         if (r->cmd == 203) nx_out64(r, 1);
         nx_out64(r, 0x8000000ull);
@@ -462,7 +464,7 @@ static uint32_t self_controller(ServiceObject *self, NxRequest *r) {
         fflush(stdout);
         _exit(0);
     case 1: case 2: case 10: case 11: case 12: case 13: case 14: case 16: case 19:
-    case 50: case 62: case 65: case 68: case 72: case 100: case 2400: case 2401:
+    case 50: case 62: case 65: case 68: case 72: case 90: case 100: case 2400: case 2401:
         return OK; // avisos y permisos: se aceptan
     case 9: { // GetLibraryAppletLaunchableEvent: ya se puede (libnx lo espera antes de abrir un applet)
         KEvent *e;
@@ -483,7 +485,7 @@ static uint32_t self_controller(ServiceObject *self, NxRequest *r) {
         nx_out64(r, 1);
         nx_out64(r, 2);
         return OK;
-    case 91: { KEvent *e; nx_out_copy_handle(r, nx_event_new(&e)); return OK; }
+    case 91: { KEvent *e; nx_out_copy_handle(r, nx_event_new(&e)); nx_event_signal(e); return OK; }
     }
     return NX_R_UNKNOWN_CMD;
 }
@@ -562,7 +564,8 @@ typedef struct {
 } Applet;
 
 static ServiceObject *salida_de_applet(uint32_t id) {
-    switch (id) {
+    // Switch 2 applet IDs carry flags in the upper bits; the type is in the low byte.
+    switch (id & 0xFF) {
     case 0x10: { // PlayerSelect: resultado 0 y el usuario
         uint8_t o[0x18] = {0};
         nx_usuario(o + 8);
@@ -592,11 +595,16 @@ static uint32_t applet_accessor(ServiceObject *self, NxRequest *r) {
         a->salida = salida_de_applet(a->id);
         if (a->salida) nx_event_signal(a->datos);
         nx_event_signal(a->estado);
-        if (!a->salida && a->id != 0x0E)
+        if (!a->salida && (a->id & 0xFF) != 0x0E)
             fprintf(stderr, "[nxrt] applet 0x%x: se cierra sin respuesta\n", a->id);
         return OK;
     case 20: case 25: case 100: case 103: case 150: return OK; // RequestExit, Terminate, PushInData, ...
     case 30: return OK;                                         // GetResult
+    case 90: // SDK 20+: cuatro opciones de lanzamiento, sin datos de salida.
+        // shortcut: solo opciones nulas; ampliar cuando se conozca el significado de valores no nulos.
+        if (r->in_size < 32 || nx_in64(r, 0) || nx_in64(r, 8) || nx_in64(r, 16) || nx_in64(r, 24))
+            return NX_R_UNKNOWN_CMD;
+        return OK;
     case 101: // PopOutData
         if (!a->salida) return R_AM_NO_DATA;
         nx_out_object(r, a->salida);
@@ -634,9 +642,9 @@ static uint32_t application_functions(ServiceObject *self, NxRequest *r) {
     case 23: { char v[16] = "1.0.0"; nx_out_bytes(r, v, 16); return OK; } // GetDisplayVersion
     case 40: nx_out8(r, 1); return OK;        // NotifyRunning
     case 50: { uint8_t id[16] = {0x6e, 0x78}; nx_out_bytes(r, id, 16); return OK; } // GetPseudoDeviceId
-    case 210: { KEvent *e; nx_out_copy_handle(r, nx_event_new(&e)); return OK; } // Switch 2 operation-mode refresh event
+    case 210: { KEvent *e; nx_out_copy_handle(r, nx_event_new(&e)); nx_event_signal(e); return OK; } // Switch 2 operation-mode refresh event
     case 321: return OK; // Switch 2 SDK compatibility probe (no reply payload)
-    case 130: case 140: { KEvent *e; nx_out_copy_handle(r, nx_event_new(&e)); return OK; }
+    case 130: case 140: { KEvent *e; nx_out_copy_handle(r, nx_event_new(&e)); nx_event_signal(e); return OK; }
     }
     return NX_R_UNKNOWN_CMD;
 }

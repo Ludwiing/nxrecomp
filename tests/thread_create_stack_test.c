@@ -18,6 +18,7 @@ void nx_thread_create(Ctx *c);
 // Lo que nx_svc enlaza del resto del runtime; esta prueba no llega a usarlo.
 uint64_t nx_now_ns(void) { return 0; }
 uint64_t nx_ticks(void) { return 0; }
+uint64_t nx_ticks_de_ns(uint64_t ns) { (void)ns; return 0; }
 uint32_t nx_send_sync_request(Ctx *c, uint32_t handle) { (void)c; (void)handle; abort(); }
 uint32_t nx_connect_named_port(const char *name, uint64_t *handle) { (void)name; (void)handle; abort(); }
 void nx_session_close(KSession *s) { (void)s; }

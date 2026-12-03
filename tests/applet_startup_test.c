@@ -113,6 +113,15 @@ int main(void) {
     NxRequest create = {.cmd = 3, .in = (uint8_t *)&create3, .in_size = sizeof create3};
     assert(creator.out_objects[0]->handle(creator.out_objects[0], &create) == 0);
     assert(create.nout_objects == 1 && !strcmp(create.out_objects[0]->name, "ILibraryAppletAccessor"));
+    uint64_t launch_options[4] = {0};
+    NxRequest options = {.cmd = 90, .in = (uint8_t *)launch_options, .in_size = sizeof launch_options};
+    assert(create.out_objects[0]->handle(create.out_objects[0], &options) == 0);
+    assert(options.out_size == 0 && options.nout_objects == 0 && options.nout_copy == 0);
+    options.in_size = sizeof launch_options - 1;
+    assert(create.out_objects[0]->handle(create.out_objects[0], &options) != 0);
+    options.in_size = sizeof launch_options;
+    launch_options[3] = 1;
+    assert(create.out_objects[0]->handle(create.out_objects[0], &options) != 0);
     NxRequest start = {.cmd = 10};
     assert(create.out_objects[0]->handle(create.out_objects[0], &start) == 0);
     NxRequest pop = {.cmd = 101}; // PlayerSelect answers, so the id was read from offset 0

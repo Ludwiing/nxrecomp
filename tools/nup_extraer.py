@@ -1,6 +1,7 @@
 """Saca de un .nup (dump de Switch 2) el título más nuevo: exefs/ y romfs/ en una carpeta, para NX2Linux.
 
-    python3 tools/nup_extraer.py <archivo.nup> <carpeta>      escribe <carpeta>/exefs y <carpeta>/romfs
+    python3 tools/nup_extraer.py <archivo.nup> <carpeta>      escribe <carpeta>/exefs, <carpeta>/romfs y, si el
+                                                              paquete trae ícono, <carpeta>/icon.jpg
     python3 tools/nup_extraer.py <archivo.nup> --info         title id y versión de cada título
 
 Imprime "progreso <hechos>/<total>" (en archivos) para la barra. Si la actualización no trae un módulo completo (un
@@ -13,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nup import Paquete, ruta_segura
 
 MODULOS = ["rtld", "main", "sdk"] + [f"subsdk{i}" for i in range(10)]
+ICONO = 3   # etiqueta del ícono JPEG en los metadatos de un título (tools/nup.py)
 
 
 def _familia(tid):
@@ -78,6 +80,15 @@ def _completar_modulos(p, t, salida):
                 break
 
 
+def icono(p):
+    """El JPEG del título de juego (base o actualización, no DLC) más nuevo que traiga uno, o None."""
+    for t in sorted(p.titulos, key=lambda x: -x["version"]):
+        jpg = p.metadatos(t).get(ICONO) if t["id"] & 0xFFF in (0, 0x800) else None
+        if jpg and jpg[:3] == b"\xff\xd8\xff":
+            return jpg
+    return None
+
+
 def extraer(ruta, salida):
     p = Paquete(ruta)
     t = p.mas_nuevo()
@@ -94,6 +105,11 @@ def extraer(ruta, salida):
             print(f"progreso {k + 1}/{len(lista)}", flush=True)
     if len(p.titulos) > 1:
         _completar_modulos(p, t, salida)
+    jpg = icono(p)
+    if jpg:
+        os.makedirs(salida, exist_ok=True)
+        with open(os.path.join(salida, "icon.jpg"), "wb") as g:
+            g.write(jpg)
 
 
 if __name__ == "__main__":

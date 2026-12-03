@@ -70,7 +70,7 @@ SDL_CFLAGS := $(shell pkg-config --cflags sdl3)
 SDL_LIBS := $(shell pkg-config --libs sdl3)
 HOST_CFLAGS := -O2 -march=x86-64-v3 -Iruntime $(SDL_CFLAGS) -Wall -Wno-unused-label -Wno-unused-function \
 	-Wno-unused-value -Wno-unused-variable -Wno-parentheses-equality
-RUNTIME := runtime/nxrt.c runtime/nxmain.c runtime/nxkern.c runtime/nxipc.c runtime/nxservices.c runtime/nxsvc_am.c runtime/nxsvc_ldr.c runtime/nxsvc_hid.c runtime/nxsvc_time.c runtime/nxsvc_fs.c runtime/nxsvc_vi.c runtime/nxdisplay.c runtime/nxinput.c runtime/nxaudio.c runtime/nxsvc_audio.c runtime/nxsvc_audren.c runtime/nxaudren.c runtime/nxsvc_acc.c runtime/nxsvc_otros.c runtime/nxsvc_opus.c runtime/nxgpu.c runtime/nxgl.c runtime/nxshader.c runtime/nxastc.c runtime/nxnvn.c runtime/nxhle.c runtime/nxcodec.c runtime/nxguest.c runtime/nxhle_event.c runtime/nxcodec_hle.c runtime/nxfont.c
+RUNTIME := runtime/nxrt.c runtime/nxmain.c runtime/nxkern.c runtime/nxipc.c runtime/nxservices.c runtime/nxsvc_am.c runtime/nxsvc_ldr.c runtime/nxsvc_hid.c runtime/nxsvc_time.c runtime/nxsvc_fs.c runtime/nxsvc_vi.c runtime/nxdisplay.c runtime/nxinput.c runtime/nxaudio.c runtime/nxsvc_audio.c runtime/nxsvc_audren.c runtime/nxaudren.c runtime/nxsvc_acc.c runtime/nxsvc_otros.c runtime/nxsvc_opus.c runtime/nxgpu.c runtime/nxgl.c runtime/nxshader.c runtime/nxastc.c runtime/nxnvn.c runtime/nxhle.c runtime/nxcodec.c runtime/nxguest.c runtime/nxhle_event.c runtime/nxcodec_hle.c runtime/nxfont.c runtime/nxsocket_hle.c
 RUNTIME_H := $(wildcard runtime/*.h)
 RECOMP := $(wildcard recomp/*.py)
 
@@ -192,6 +192,14 @@ test-codec: $(B)/nxcodec_vp9_test $(B)/nxcodec_hle_test
 	$(B)/nxcodec_vp9_test
 	$(B)/nxcodec_hle_test
 
+$(B)/nvn2_pendientes_test: tests/nvn2_pendientes_test.c runtime/nxnvn.c runtime/nvn_procs.inc runtime/nvn2_procs_pendientes.inc $(RUNTIME_H) | $(B)
+	$(CLANG) -O1 -w -Iruntime -Iruntime/nvn -ffunction-sections -fdata-sections -Wl,--gc-sections $< runtime/nxnvn.c -lpthread -o $@
+
+$(B)/socket_hle_test: tests/socket_hle_test.c runtime/nxsocket_hle.c $(RUNTIME_H) | $(B)
+	$(CLANG) -O1 -Wall -Iruntime $< runtime/nxsocket_hle.c -o $@
+$(B)/tick_hz_test: tests/tick_hz_test.c runtime/nxrt.c $(RUNTIME_H) | $(B)
+	$(CLANG) -O1 -Iruntime -ffunction-sections -fdata-sections -Wl,--gc-sections $< runtime/nxrt.c -lpthread -o $@
+
 $(B)/nxkern_event_handle_test: tests/nxkern_event_handle_test.c runtime/nxkern.c $(RUNTIME_H) | $(B)
 	$(CLANG) -O1 -Iruntime -ffunction-sections -fdata-sections -Wl,--gc-sections $< runtime/nxkern.c -lpthread -o $@
 
@@ -252,7 +260,7 @@ $(B)/storage_concurrency_test: tests/storage_concurrency_test.c runtime/nxsvc_fs
 $(B)/nv_sync_event_test: tests/nv_sync_event_test.c runtime/nxsvc_vi.c runtime/nxgpu.c $(RUNTIME_H) | $(B)
 	$(CLANG) -O1 -Iruntime $(SDL_CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections $< runtime/nxgpu.c -lpthread -lEGL -lOpenGL -lm -o $@
 
-test-startup: $(B)/ipc_tipc_test $(B)/applet_startup_test $(B)/ldr_ro_test $(B)/pl_fuentes_test $(B)/nxfont_work_test $(B)/native_window_test $(B)/vi2_session_test $(B)/nvn_device_info_test $(B)/hid_startup_test $(B)/hid_npad_condition_test $(B)/hid_npad_seqlock_test $(B)/hid_key_cycle_test $(B)/storage_concurrency_test $(B)/nv_sync_event_test $(B)/nxkern_event_handle_test $(B)/chat_gsv_tipc_test $(B)/chat_servicio_test $(B)/mii_servicio_test $(B)/thread_create_stack_test $(B)/datos_sistema_test
+test-startup: $(B)/nxguest_test $(B)/nxhle_event_test $(B)/socket_hle_test $(B)/tick_hz_test $(B)/nvn2_pendientes_test $(B)/ipc_tipc_test $(B)/applet_startup_test $(B)/ldr_ro_test $(B)/pl_fuentes_test $(B)/nxfont_work_test $(B)/native_window_test $(B)/vi2_session_test $(B)/nvn_device_info_test $(B)/hid_startup_test $(B)/hid_npad_condition_test $(B)/hid_npad_seqlock_test $(B)/hid_key_cycle_test $(B)/storage_concurrency_test $(B)/nv_sync_event_test $(B)/nxkern_event_handle_test $(B)/chat_gsv_tipc_test $(B)/chat_servicio_test $(B)/mii_servicio_test $(B)/thread_create_stack_test $(B)/datos_sistema_test
 	$(B)/ipc_tipc_test
 	$(B)/applet_startup_test
 	$(B)/ldr_ro_test
@@ -268,6 +276,10 @@ test-startup: $(B)/ipc_tipc_test $(B)/applet_startup_test $(B)/ldr_ro_test $(B)/
 	$(B)/storage_concurrency_test
 	$(B)/nv_sync_event_test
 	$(B)/nxkern_event_handle_test
+	$(B)/tick_hz_test
+	$(B)/tick_hz_test switch2
+	$(B)/socket_hle_test
+	$(B)/nvn2_pendientes_test
 	$(B)/nxguest_test
 	$(B)/nxhle_event_test
 	$(B)/chat_gsv_tipc_test
@@ -297,8 +309,12 @@ $(B)/nvn2_program_test: tests/nvn2_program_test.c runtime/nvn/nvn2_program.h | $
 $(B)/nvn_cmd_memory_test: tests/nvn_cmd_memory_test.c runtime/nvn/nvn_api_cmd.c runtime/nvn/nvn_api.h runtime/nvn/nvn_obj.h | $(B)
 	$(CLANG) -O1 -Wall -Wextra -Iruntime -Iruntime/nvn -Iruntime/nvn/third_party/vma tests/nvn_cmd_memory_test.c runtime/nvn/nvn_api_cmd.c -o $@
 
-test-nvn-cmd: $(B)/nvn_cmd_memory_test
+$(B)/nvn_descriptor_pool_test: tests/nvn_descriptor_pool_test.c runtime/nvn/nvn_descriptor_pool.c runtime/nvn/nvn_api.h runtime/nvn/nvn_obj.h runtime/nvn/nvn_hmap.h | $(B)
+	$(CLANG) -O1 -Wall -Wextra -Iruntime -Iruntime/nvn tests/nvn_descriptor_pool_test.c runtime/nvn/nvn_descriptor_pool.c -o $@
+
+test-nvn-cmd: $(B)/nvn_cmd_memory_test $(B)/nvn_descriptor_pool_test
 	$(B)/nvn_cmd_memory_test 2>$(B)/nvn_cmd_memory.txt || { cat $(B)/nvn_cmd_memory.txt; exit 1; }
+	$(B)/nvn_descriptor_pool_test
 
 # Decodificador SM86 (Switch 2) en C contra el de Python; sm86_tablas.h se regenera a mano con tools/sm86_c.py
 $(B)/sm86_dec_test: tests/sm86_dec_test.c runtime/nvn/sm86_dec.c runtime/nvn/sm86_dec.h runtime/nvn/sm86_tablas.h | $(B)
@@ -356,6 +372,8 @@ test: all test-startup test-identidad test-codec test-nvn-cmd $(B)/framegen_test
 	done; \
 	python3 tests/nso_test.py || ok=0; \
 	python3 tests/program_boot_test.py || ok=0; \
+	python3 tests/jumptable_test.py || ok=0; \
+	python3 tests/motor_hookshot_test.py || ok=0; \
 	python3 tests/thread_hooks_test.py || ok=0; \
 	python3 tests/svc_break_test.py $(B)/romper_abort $(B)/romper_ilegible || ok=0; \
 	python3 tests/salidas_test.py || ok=0; \
@@ -373,7 +391,7 @@ test: all test-startup test-identidad test-codec test-nvn-cmd $(B)/framegen_test
 	elif [ $$r = 77 ]; then echo "(sin build/sm86_spec.json no se prueba el decodificador SM86 en C)"; else echo "MAL: decodificador SM86 en C (ver $(B)/sm86_dec.txt)"; ok=0; fi; \
 	python3 tests/sm86_programa_test.py >$(B)/sm86_programa.txt 2>&1; r=$$?; \
 	if [ $$r = 0 ]; then grep -h "^OK\|^(sin" $(B)/sm86_programa.txt; \
-	elif [ $$r = 77 ]; then echo "(sin totk_xlate o sin CUDA no se prueba la bajada de programas SM86)"; else echo "MAL: bajada de programas SM86 (ver $(B)/sm86_programa.txt)"; ok=0; fi; \
+	elif [ $$r = 77 ]; then echo "(sin build/sm86_spec.json, totk_xlate o CUDA no se prueba la bajada de programas SM86)"; else echo "MAL: bajada de programas SM86 (ver $(B)/sm86_programa.txt)"; ok=0; fi; \
 	if [ ! -f build/sm86_spec.json ]; then echo "(sin build/sm86_spec.json no se prueba la bajada de VOTE, FSET y PLOP3)"; \
 	elif python3 tools/sm86_baja_predicados.py probar 1500 >$(B)/sm86_predicados.txt 2>&1; then echo "OK: bajada de VOTE, FSET y PLOP3 ejecutada contra SM86 ($$(head -1 $(B)/sm86_predicados.txt))"; \
 	else echo "MAL: bajada de VOTE, FSET y PLOP3 (ver $(B)/sm86_predicados.txt)"; ok=0; fi; \

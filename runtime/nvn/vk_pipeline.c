@@ -936,6 +936,8 @@ static VkDescriptorType descriptor_type(int kind, const GfxShaderRes *r) {
 static VkShaderStageFlags stage_bit(int stage, int mesh_nv) {
     switch (stage) {
     case GFX_STAGE_VS: return VK_SHADER_STAGE_VERTEX_BIT;
+    case GFX_STAGE_TCS: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+    case GFX_STAGE_TES: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
     case GFX_STAGE_FS: return VK_SHADER_STAGE_FRAGMENT_BIT;
     case GFX_STAGE_TASK: return VK_SHADER_STAGE_TASK_BIT_EXT;
     case GFX_STAGE_MESH: return mesh_nv ? VK_SHADER_STAGE_MESH_BIT_NV : VK_SHADER_STAGE_MESH_BIT_EXT;
@@ -1000,10 +1002,12 @@ static int module_binding_missing(const GfxShader *s, const VkDescriptorSetLayou
 }
 
 // Checks both stages of a graphics pipeline against its layout; 0 with why filled when one uses a missing binding.
-static int layout_covers(const VkPipeState *s, const Layout *l, uint32_t fs_off, char *why, size_t cap) {
+static int layout_covers(const VkPipeState *s, const Layout *l, uint32_t tcs_off, uint32_t tes_off, uint32_t fs_off, char *why, size_t cap) {
     uint32_t nv = l->set1 ? l->n0 : l->n;
     int m = module_binding_missing(s->vs, l->b, nv, 0);
     const char *stage = "vertex";
+    if (m < 0 && s->tcs) m = module_binding_missing(s->tcs, l->b, l->n, tcs_off), stage = "tessellation control";
+    if (m < 0 && s->tes) m = module_binding_missing(s->tes, l->b, l->n, tes_off), stage = "tessellation evaluation";
     if (m < 0 && s->fs) {
         m = l->set1 ? module_binding_missing(s->fs, l->b + l->n0, l->n - l->n0, 0) : module_binding_missing(s->fs, l->b, l->n, fs_off);
         stage = "fragment";
@@ -1240,10 +1244,10 @@ static Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipel
 // ---- graphics pipelines
 
 typedef struct {                       // normalized: zero where the state is dynamic or unused
-    const GfxShader *vs, *fs;
+    const GfxShader *vs, *tcs, *tes, *fs;
     const GfxShader *task, *mesh;
     uint32_t color[8], depth, stencil; // VkFormat
-    uint8_t n_color, samples, topo_class, minus_w;
+    uint8_t n_color, samples, topo_class, minus_w, patch_size;
     uint8_t clamp, poly_mode, a2c, logic_op;   // logic_op: VkLogicOp + 1 when enabled
     uint8_t blend_en, dsb, fbl, pad;  // dsb: an enabled target blends with a SRC1 factor; fbl: VkPipeState.feedback
     uint32_t wmask;
@@ -1300,10 +1304,10 @@ uint32_t vk_pipeline_target_wmask(const VkPipeState *s, int i) { return target_w
 
 static void gkey_fill(const VkPipeState *s, GKey *k) {
     memset(k, 0, sizeof *k);
-    k->vs = s->vs, k->fs = s->fs;
+    k->vs = s->vs, k->tcs = s->tcs, k->tes = s->tes, k->fs = s->fs;
     k->task = s->task, k->mesh = s->mesh;
     k->mesh_pipeline = s->mesh != NULL;
-    k->indep = (uint8_t)(k->mesh_pipeline ? 0 : P.indep);
+    k->indep = (uint8_t)(k->mesh_pipeline || s->tcs || s->tes ? 0 : P.indep);
     k->n_color = (uint8_t)target_count(s);
     for (int i = 0; i < k->n_color; i++) k->color[i] = target_format(s->color_fmt[i], NULL, NULL);
     int d, st;
@@ -1312,6 +1316,7 @@ static void gkey_fill(const VkPipeState *s, GKey *k) {
     k->stencil = st ? df : VK_FORMAT_UNDEFINED;
     k->samples = s->samples > 1 ? s->samples : 1;
     k->topo_class = k->mesh_pipeline ? 0 : (uint8_t)topology_class(vk_pipeline_topology(s->prim));
+    k->patch_size = s->patch_size;
     k->minus_w = s->depth_minus_w != 0;
     k->dsb = s->fs && P.f_dual_src && uses_src1(s);
     k->fbl = s->fs ? s->feedback : 0;
@@ -1481,8 +1486,8 @@ out:
 
 static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l, uint32_t fs_off) {
     if (k->mesh_pipeline) return create_mesh_graphics(s, k, l);
-    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
-    uint64_t vw, fw;
+    VkShaderModule vm = VK_NULL_HANDLE, tm = VK_NULL_HANDLE, em = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    uint64_t vw, fw, tw, ew;
     const uint32_t *vcode = gfx_shader_spirv(s->vs, &vw);
     uint32_t *vpatched = NULL, *fpatched = NULL;
     if (l->set1) {   // independent layouts: outputs from the vertex shader's union, not from this fragment shader
@@ -1526,13 +1531,24 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
         if (fcode) fm = make_module(fcode, fw);
     }
     vm = make_module(vcode, vw);
+    if (s->tcs) tm = make_module(gfx_shader_spirv(s->tcs, &tw), tw);
+    if (s->tes) em = make_module(gfx_shader_spirv(s->tes, &ew), ew);
     free(vpatched), free(fpatched);
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (!vm || (s->fs && !fm)) goto out;
+    if (!vm || (s->tcs && !tm) || (s->tes && !em) || (s->fs && !fm)) goto out;
 
-    VkPipelineShaderStageCreateInfo stages[2] = {
+    VkPipelineShaderStageCreateInfo stages[4] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, .module = tm, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, .module = em, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main"}};
+    uint32_t ns = 1;
+    if (s->tcs) ns++;
+    if (s->tes) ns++;
+    if (s->fs) ns++;
+    if (!s->tcs) stages[1] = stages[2];
+    if (!s->tcs && !s->tes) stages[1] = stages[3];
+    else if (!s->tes) stages[s->tcs ? 2 : 1] = stages[3];
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqv, rqf;
     uint64_t sw;
     const uint32_t *scode = gfx_shader_spirv(s->vs, &sw);   // vcode may be a patched copy that is freed by now
@@ -1554,6 +1570,8 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
                                                       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = class_base[k->topo_class]};
+    VkPipelineTessellationStateCreateInfo ts = {.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+                                                .patchControlPoints = k->patch_size ? k->patch_size : 3};
     VkPipelineViewportDepthClipControlCreateInfoEXT clip = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
                                                             .negativeOneToOne = k->minus_w};
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = &clip};
@@ -1590,13 +1608,13 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
                                         .pColorAttachmentFormats = (const VkFormat *)k->color,
                                         .depthAttachmentFormat = (VkFormat)k->depth, .stencilAttachmentFormat = (VkFormat)k->stencil};
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri,
-                                       .stageCount = s->fs ? 2 : 1, .pStages = stages, .pVertexInputState = &vi,
+                                       .stageCount = ns, .pStages = stages, .pVertexInputState = &vi,
                                        .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs,
                                        .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb,
-                                       .pDynamicState = &dy, .layout = l->layout};
+                                       .pDynamicState = &dy, .pTessellationState = s->tes ? &ts : NULL, .layout = l->layout};
     if (k->fbl & 1) pi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
-    pi.flags |= vk_noopt_flags(stage_words(s->vs, s->fs, NULL));
+    pi.flags |= vk_noopt_flags(stage_words(s->vs, s->tcs ? s->tcs : s->tes, s->fs));
     uint64_t p0 = perf_begin();
     VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
@@ -1608,6 +1626,8 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     }
 out:
     if (vm) vkDestroyShaderModule(P.device, vm, NULL);
+    if (tm) vkDestroyShaderModule(P.device, tm, NULL);
+    if (em) vkDestroyShaderModule(P.device, em, NULL);
     if (fm) vkDestroyShaderModule(P.device, fm, NULL);
     return pipe;
 }
@@ -2333,27 +2353,48 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
                 if (!layout_covers_mesh(s, l, mesh_off, fs_off, mesh_lack, sizeof mesh_lack)) why = mesh_lack, l = NULL;
             }
         }
-    } else if (!s->vs || gfx_shader_stage(s->vs) != GFX_STAGE_VS || (s->fs && gfx_shader_stage(s->fs) != GFX_STAGE_FS)) why = "stage mismatch";
-    else if (k->topo_class == 3) why = "patches need tessellation stages, which are not translated";
-    else if ((span = binding_span(s->vs)), P.indep) {
+    } else if (!s->vs || gfx_shader_stage(s->vs) != GFX_STAGE_VS || (s->fs && gfx_shader_stage(s->fs) != GFX_STAGE_FS) ||
+               (k->topo_class == 3 && (!s->tes || (s->tcs && gfx_shader_stage(s->tcs) != GFX_STAGE_TCS) || gfx_shader_stage(s->tes) != GFX_STAGE_TES)))
+        why = "graphics stage mismatch";
+    else if ((span = binding_span(s->vs)), P.indep && !s->tcs && !s->tes) {
         Bindings F = {0};
         if (!add_stage(&B, s->vs, 0) || (s->fs && !add_stage(&F, s->fs, 0))) why = "too many bindings";
         else if (!(l = layout_pair(&B, &F))) why = "descriptor layout creation failed";
         span = 1;
-    } else if (!add_stage(&B, s->vs, 0) || (s->fs && !add_stage(&B, s->fs, span - 1))) why = "too many bindings";
-    else if (!(l = layout_get(&B))) why = "descriptor layout creation failed";
+    } else {
+        uint32_t tcs_off = span - 1, tes_off = tcs_off;
+        if (s->tcs) span = tcs_off + binding_span(s->tcs), tes_off = span - 1;
+        if (s->tes) span = tes_off + binding_span(s->tes);
+        uint32_t fs_off = span - 1;
+        if (!add_stage(&B, s->vs, 0) || (s->tcs && !add_stage(&B, s->tcs, tcs_off)) ||
+            (s->tes && !add_stage(&B, s->tes, tes_off)) || (s->fs && !add_stage(&B, s->fs, fs_off))) why = "too many bindings";
+        else if (!(l = layout_get(&B))) why = "descriptor layout creation failed";
+        if (!why) span = fs_off + (s->fs ? binding_span(s->fs) : 1);
+    }
     char lack[128];
-    if (!why && !k->mesh_pipeline && !layout_covers(s, l, span - 1, lack, sizeof lack)) why = lack, l = NULL;
+    uint32_t tcs_off = binding_span(s->vs) - 1, tes_off = s->tcs ? tcs_off + binding_span(s->tcs) - 1 : tcs_off;
+    fs_off = (s->tes ? tes_off + binding_span(s->tes) : s->tcs ? tcs_off + binding_span(s->tcs) : binding_span(s->vs)) - 1;
+    if (!why && !k->mesh_pipeline && !layout_covers(s, l, tcs_off, tes_off, fs_off, lack, sizeof lack)) why = lack, l = NULL;
     VkPipeline pipe = VK_NULL_HANDLE;
     Job *j = NULL;
     if (!why && mode && workers_start() && (j = calloc(1, sizeof *j))) {
-        *j = (Job){.l = l, .fs_off = span - 1, .low = mode == 2, .prebuild = mode == 2, .worker = -1, .s = *s, .k = *k};
-    } else if (!why && !(pipe = create_graphics(s, k, l, span - 1))) {
+        *j = (Job){.l = l, .fs_off = fs_off, .low = mode == 2, .prebuild = mode == 2, .worker = -1, .s = *s, .k = *k};
+    } else if (!why && !(pipe = create_graphics(s, k, l, fs_off))) {
         why = "pipeline creation failed";
     }
     if (why) {
         P.stats.failures++;
         rt_log("vk_pipeline: graphics pipeline not built: %s", why);
+        if (rt_trace & RT_TRACE_GFX) {
+            const uint8_t *vs = s->vs ? gfx_shader_input_id(s->vs) : NULL;
+            const uint8_t *fs = s->fs ? gfx_shader_input_id(s->fs) : NULL;
+            rt_log("vk_pipeline: skipped state prim %u targets %u [%#x %#x %#x %#x] depth %#x samples %u "
+                   "vs %02x%02x%02x%02x fs %02x%02x%02x%02x",
+                   s->prim, k->n_color, (unsigned)k->color[0], (unsigned)k->color[1],
+                   (unsigned)k->color[2], (unsigned)k->color[3], (unsigned)k->depth, k->samples,
+                   vs ? (unsigned)vs[0] : 0, vs ? (unsigned)vs[1] : 0, vs ? (unsigned)vs[2] : 0, vs ? (unsigned)vs[3] : 0,
+                   fs ? (unsigned)fs[0] : 0, fs ? (unsigned)fs[1] : 0, fs ? (unsigned)fs[2] : 0, fs ? (unsigned)fs[3] : 0);
+        }
     } else if (!j) {
         P.stats.graphics++;
         if (mode != 2 && !k->mesh_pipeline) keys_note(s);

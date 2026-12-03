@@ -444,6 +444,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     VkTexImage *p = &e->pub;
     p->image = img;
     p->format = f.vk;
+    p->nvn_format = (uint16_t)d->format;
     p->type = type;
     p->usage = usage;
     p->aspect = aspect_of(&f);
@@ -555,7 +556,13 @@ static void destroy_tex(Tex *e) {
 // frames every 40-50 s on a GTX 1050 Ti, then the textures still in use were created and uploaded again.
 #define RELEASED_MAX 2048
 static void sweep_released(void) {
-    while (nreleased > RELEASED_MAX && rel_head) destroy_tex(rel_head);
+    Tex *e = rel_head;
+    while (nreleased > RELEASED_MAX && e) {
+        Tex *next = e->rel_next;
+        if (e->pub.gpu_owned || e->gpu_dirty) { e = next; continue; }
+        destroy_tex(e);
+        e = next;
+    }
 }
 
 // TOTK_TEX_VRAM_PRESSURE (percent of the device-local budget, default 90; 0 = off): above it, each submit drops up to

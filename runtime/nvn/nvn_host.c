@@ -131,3 +131,16 @@ void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h)
 void rdoc_init(void) {}
 int rdoc_active(void) { return 0; }
 void rdoc_after_present(uint64_t frame) { (void)frame; }
+
+void rt_diag_write(const char *who, uint64_t addr, uint64_t size) {
+    static uint64_t lo = 1, hi;
+    static int n;
+    if (lo == 1) {
+        const char *e = getenv("NX_DIAG_ESCRITURAS");
+        unsigned long long a, b;
+        if (e && sscanf(e, "%llx:%llx", &a, &b) == 2) lo = a, hi = b; else lo = hi = 0;
+    }
+    if (!hi || addr >= hi || addr + size <= lo) return;
+    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 400)
+        fprintf(stderr, "[diag] %s escribe 0x%llx +0x%llx\n", who, (unsigned long long)addr, (unsigned long long)size);
+}
