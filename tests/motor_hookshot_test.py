@@ -61,6 +61,7 @@ def main():
 
     j = motor.Juego(carpeta)
     assert isinstance(motor.motor_especial(j), especiales.Hookshot), "OoT S2 no va por el motor Hookshot"
+    assert especiales.Hookshot().repo() == os.path.dirname(nx2), "el registro nombraría otra carpeta de Hookshot"
 
     avisos = construir(motor, j)
     assert avisos[-1][0] == "fin", avisos[-6:]
@@ -100,7 +101,20 @@ def main():
     avisos = construir(motor, motor.Juego(carpeta), desde="recompilar")
     assert avisos[-1][:2] == ("error", None) and "no es el juego" in avisos[-1][2], avisos[-3:]
 
-    print("OK: motor Hookshot de NX2Linux (pasos, progreso, menú, jugar, --user, ejecutable perdido, --check bad)")
+    # El .nup con que se agregó ya no está y "hookshot" no guarda su ruta (como lo dejó una sesión vieja):
+    # el aviso nombra ese .nup en vez de pedir una carpeta exefs/romfs que nunca hubo, y no llama a Hookshot
+    del os.environ["FAKE_BAD"]
+    j = motor.Juego(carpeta)
+    j.datos["hookshot"] = {"usuario": usuario}
+    j.guardar()
+    os.remove(nup)
+    n_antes = len(open(os.environ["FAKE_LOG"]).read().splitlines())
+    avisos = construir(motor, motor.Juego(carpeta))
+    assert avisos[-1][:2] == ("error", None) and f"ya no está {nup}" in avisos[-1][2], avisos[-3:]
+    assert len(open(os.environ["FAKE_LOG"]).read().splitlines()) == n_antes, "llamó a Hookshot sin el juego"
+
+    print("OK: motor Hookshot de NX2Linux (pasos, progreso, menú, jugar, --user, ejecutable perdido, --check bad, "
+          ".nup perdido)")
 
 
 try:

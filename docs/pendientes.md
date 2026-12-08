@@ -520,3 +520,32 @@ Si ahí se cuelan bits de float en los registros de 16 bytes, está cerrada la c
   que otro hilo aún no llenó. Sin `--traza` no se puede saber la instrucción ARM anterior al writer.
 - Para avanzar: recompilar con `--traza` y añadir un **anillo de los últimos N PC ARM por hilo** volcado
   al cerrar (o usar `ptrace` con DR0/DR7 en vez de GDB, que se cae al crear vigilantes desde `stop()`).
+
+### 2026-12-05: anillo de escrituras ARM (traza)
+
+Se construyó `/home/optimuxdk/bananza_traza/juego_traza` (919 MB) a partir del C del juego con
+`nx_trace_pc(c, PC)` inyectado **antes de cada store** (`tools/diagnostico/preparar_traza.py`) y un
+anillo de 64 entradas por hilo en `Ctx` (`runtime/nxrt.h`, volcado en `on_crash` de `nxrt.c` y
+`nx_volcar_anillos()` en `nxkern.c`). Log: `/home/optimuxdk/bananza_traza/run2.log`.
+
+- Funciona: al fallar se volcan las últimas 64 escrituras ARM (PC, LR, x0..x3, SP) de **todos** los hilos.
+- El fallo fue en el hilo 85 (`entry=0x95ab5c4`) con `si_addr=0x1`, última instrucción ARM `0x8940120`
+  (dentro de `f_8940110`, free). El anillo muestra que se llamó a `free(5)`:
+  `f_8c07ba0` (destructor, `funciones_0032_013.c:80123`) leyó `[x19+24]` con x19=`0x10d4c3de48`
+  y ese campo valía **5**, no un puntero. En el mismo destructor los campos +72 y +56 sí contenían
+  punteros válidos y se liberaron sin problema.
+- Los 64 stores anteriores de ese hilo (mapeados con `bananza_traza/pcs.py`) **no incluyen** quién
+  escribió el 5: entre otros están `f_8c05db0`, el propio asignador, `f_8980d18` y el inicio del
+  destructor. El writer está más atrás o en otro hilo.
+- Se buscaron en todos los anillos stores con valor 5: `0x95ab66c` (`funciones_0098.c:50498`,
+  escribe 0 y 1 en +168 del objeto de hilo) y `0x861e98c/990` (prólogo de `f_861e988`) son ruido;
+  ninguno explica el campo +24 del objeto `0x10d4c3de48`.
+- Hipótesis abierta: el campo +24 nunca se inicializó y quedó con datos de una vida anterior del bloque
+  (el asignador del juego **no zeroa**), o se escribió mucho antes. Para decidirlo: ampliar el anillo a
+  256/512 entradas (recompilar ~30 min) o poner un watchpoint de hardware sobre `[obj+24]` desde que
+  se crea el objeto. No se ha tocado el juego ni se ha aplicado parchespeculativo.
+
+Nota: en esta máquina falta `totk_xlate` en la ruta del entorno
+(`/home/optimuxdk/Projects/totk-pc-recomp/build/xlate/totk_xlate`); hay copias en
+`/home/optimuxdk/Projects/totk-pc-recomp/tools/xlate/bin/Release/net10.0/`. Eso ensucia el log con
+mensajes de shaders pero no afecta al fallo de CPU.

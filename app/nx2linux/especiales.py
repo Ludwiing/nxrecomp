@@ -171,7 +171,8 @@ class Hookshot(Especial):
         return motor.leer_config().get(self.clave_config) or os.path.expanduser("~/Applications/Hookshot/hookshot-builder")
 
     def repo(self):
-        return os.path.dirname(self.builder())
+        b = self.builder()  # la carpeta de lo que corre _cli: el AppImage o el código de Hookshot
+        return os.path.dirname(b) if os.access(b, os.X_OK) else os.path.dirname(os.path.dirname(self._local_cli()))
 
     def sirve(self, j):
         return os.access(self.builder(), os.X_OK) or os.path.isfile(self._local_cli())
@@ -203,7 +204,7 @@ class Hookshot(Especial):
         h = j.datos.get("hookshot") or {}
         if not h.get('nup'):
             origen = j.datos.get('origen', {}).get('base', '')
-            if origen.lower().endswith('.nup') and os.path.isfile(origen):
+            if origen.lower().endswith('.nup'):  # si ya no está, el aviso de abajo nombra el .nup
                 h = {'nup': origen}
         if h.get("nup"):
             if not os.path.isfile(h["nup"]):
